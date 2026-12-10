@@ -304,11 +304,13 @@ The `finally` block deletes the temporary directory and logs a warning if deleti
 
 ### Restore formats
 
-`RestoreToTemporaryAsync` chooses the restore method from the backup file's extension. It writes to `<temp>/sqlite-verify-<guid>/restore-check.sqlite`.
+`RestoreToTemporaryAsync` peels the trailing extensions off the backup file name one at a time, in whatever order they appear. It writes to `<temp>/sqlite-verify-<guid>/restore-check.sqlite`. Intermediate layers are written to the same directory and removed once the next layer is produced.
 
-- `.enc`: decrypted with AES-256. The key is read from `BACKUP_ENCRYPTION_KEY`, then from `AppSettings.EncryptionKey`. A missing or invalid key throws `VerificationException`.
+- `.enc`: decrypted with AES-256. The key is read from `BACKUP_ENCRYPTION_KEY`, then from `AppSettings.EncryptionKey`. A missing or invalid key throws `VerificationException`. A wrong key with a valid format is not detected here; decryption then fails with a padding error, or the later steps fail.
 - `.gz`: decompressed with `GZipStream`.
-- Any other extension: copied with `File.Copy`.
+- No known extension left: copied with `File.Copy`.
+
+So `.sqlite`, `.sqlite.gz`, `.sqlite.enc`, `.sqlite.enc.gz` and `.sqlite.gz.enc` all restore to a plain SQLite file.
 
 ### Key public methods
 
@@ -323,7 +325,6 @@ The `finally` block deletes the temporary directory and logs a warning if deleti
 
 ### Known limitations
 
-- **Encrypted and compressed backups fail verification.** `BackupService` writes encrypted files first and then compresses them, so the name ends in `.enc.gz`. `RestoreToTemporaryAsync` checks for `.enc` at the end of the name, so it only decompresses. The result is still ciphertext, and the integrity check fails.
 - **Temporary directories are not removed.** `VerifyBackupAsync` stores the restored file path, not the directory, in `RestoreVerification.TemporaryDirectory`. The `finally` block checks that value with `Directory.Exists`, so the check is always false and the directory is left behind. If `RestoreToTemporaryAsync` throws, the directory is also left behind, because the property is never set in that case.
 - **Record counts can be silently zero.** If listing or counting tables fails, `CountRecordsAsync` logs a warning and returns `0`. A `RecordCount` of `0` does not prove the database is empty.
 

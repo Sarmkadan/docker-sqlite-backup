@@ -258,9 +258,12 @@ public sealed class VerificationService : IVerificationService
 
     /// <summary>
     /// Restores a backup to a temporary location for verification.
-    /// If the backup file has a <c>.enc</c> extension it is decrypted first using the
-    /// configured AES-256 key so that the integrity check runs against the plaintext database.
+    /// Trailing <c>.enc</c> (AES-256 decryption) and <c>.gz</c> (gzip decompression) extensions are
+    /// peeled off one at a time, in whichever order they appear, so <c>.sqlite.enc.gz</c> and
+    /// <c>.sqlite.gz.enc</c> both restore to a plain SQLite file. Intermediate files are written
+    /// inside the same temporary directory and removed once the next layer is produced.
     /// </summary>
+    /// <exception cref="VerificationException">Thrown when a layer is encrypted and no valid key is configured.</exception>
     public async Task<string> RestoreToTemporaryAsync(BackupResult backup)
     {
         System.ArgumentNullException.ThrowIfNull(backup);
@@ -270,32 +273,64 @@ public sealed class VerificationService : IVerificationService
 
         var tempDbPath = Path.Combine(tempDir, RestoreCheckFileName);
 
-        if (backup.BackupFilePath.EndsWith(BackupConstants.EncryptedBackupExtension, StringComparison.OrdinalIgnoreCase))
-        {
-            var encryptionKey = Environment.GetEnvironmentVariable(BackupConstants.EncryptionKeyEnvironmentVariable)
-                                ?? _appSettings.EncryptionKey;
+        // logicalPath is the original name with peeled extensions removed; it decides the next layer.
+        // currentPath is the file that currently holds the bytes of the next layer.
+        var logicalPath = backup.BackupFilePath;
+        var currentPath = backup.BackupFilePath;
+        var layerIndex = 0;
 
-            if (string.IsNullOrWhiteSpace(encryptionKey) || !EncryptionUtility.IsValidKey(encryptionKey))
+        while (true)
+        {
+            string nextPath;
+
+            if (logicalPath.EndsWith(BackupConstants.EncryptedBackupExtension, StringComparison.OrdinalIgnoreCase))
             {
-                throw new VerificationException(EncryptionKeyMissingMessage, backup.Id);
+                var encryptionKey = Environment.GetEnvironmentVariable(BackupConstants.EncryptionKeyEnvironmentVariable)
+                                    ?? _appSettings.EncryptionKey;
+
+                if (string.IsNullOrWhiteSpace(encryptionKey) || !EncryptionUtility.IsValidKey(encryptionKey))
+                {
+                    throw new VerificationException(EncryptionKeyMissingMessage, backup.Id);
+                }
+
+                nextPath = Path.Combine(tempDir, $"layer-{layerIndex++}.bin");
+                _logger.LogInformation("Decrypting encrypted backup for verification: {FilePath}", backup.BackupFilePath);
+                await EncryptionUtility.DecryptFileAsync(currentPath, nextPath, encryptionKey);
+                logicalPath = logicalPath[..^BackupConstants.EncryptedBackupExtension.Length];
+            }
+            else if (logicalPath.EndsWith(BackupConstants.CompressedBackupExtension, StringComparison.OrdinalIgnoreCase))
+            {
+                nextPath = Path.Combine(tempDir, $"layer-{layerIndex++}.bin");
+                _logger.LogInformation("Decompressing gzip backup for verification: {FilePath}", backup.BackupFilePath);
+                await using (var compressedStream = File.OpenRead(currentPath))
+                await using (var gzipStream = new GZipStream(compressedStream, CompressionMode.Decompress))
+                await using (var outputStream = File.Create(nextPath))
+                {
+                    await gzipStream.CopyToAsync(outputStream);
+                }
+                logicalPath = logicalPath[..^BackupConstants.CompressedBackupExtension.Length];
+            }
+            else
+            {
+                break;
             }
 
-            _logger.LogInformation("Decrypting encrypted backup for verification: {FilePath}", backup.BackupFilePath);
-            await EncryptionUtility.DecryptFileAsync(backup.BackupFilePath, tempDbPath, encryptionKey);
+            // Never delete the original backup file; only intermediate layers are removed.
+            if (currentPath != backup.BackupFilePath)
+            {
+                File.Delete(currentPath);
+            }
+
+            currentPath = nextPath;
         }
-        else if (backup.BackupFilePath.EndsWith(BackupConstants.CompressedBackupExtension, StringComparison.OrdinalIgnoreCase))
+
+        if (currentPath == backup.BackupFilePath)
         {
-            _logger.LogInformation("Decompressing gzip backup for verification: {FilePath}", backup.BackupFilePath);
-            await using (var compressedStream = File.OpenRead(backup.BackupFilePath))
-            await using (var gzipStream = new GZipStream(compressedStream, CompressionMode.Decompress))
-            await using (var outputStream = File.Create(tempDbPath))
-            {
-                await gzipStream.CopyToAsync(outputStream);
-            }
+            await Task.Run(() => File.Copy(backup.BackupFilePath, tempDbPath, overwrite: true));
         }
         else
         {
-            await Task.Run(() => File.Copy(backup.BackupFilePath, tempDbPath, overwrite: true));
+            File.Move(currentPath, tempDbPath, overwrite: true);
         }
 
         return tempDbPath;
