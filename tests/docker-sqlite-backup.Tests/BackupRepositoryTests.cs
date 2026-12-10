@@ -115,5 +115,66 @@ namespace DockerSqliteBackup.Tests
             
             result.Should().NotBeNull();
         }
+
+        [Fact]
+        public async Task DeleteBackupResultAsync_RemovesResultAndItsVerifications()
+        {
+            await _repository.InitializeAsync();
+            var schedule = await _repository.CreateScheduleAsync(CreateSchedule());
+            var result = await _repository.CreateBackupResultAsync(CreateBackupResult(schedule.Id));
+            await _repository.SaveRestoreVerificationAsync(new RestoreVerification { BackupResultId = result.Id, IsSuccessful = true });
+
+            await _repository.DeleteBackupResultAsync(result.Id);
+
+            (await CountRowsAsync("BackupResults", "Id", result.Id)).Should().Be(0);
+            (await CountRowsAsync("RestoreVerifications", "BackupResultId", result.Id)).Should().Be(0);
+        }
+
+        [Fact]
+        public async Task DeleteScheduleAsync_RemovesScheduleAndAllDependentRows()
+        {
+            await _repository.InitializeAsync();
+            var schedule = await _repository.CreateScheduleAsync(CreateSchedule());
+            var result = await _repository.CreateBackupResultAsync(CreateBackupResult(schedule.Id));
+            await _repository.SaveRestoreVerificationAsync(new RestoreVerification { BackupResultId = result.Id, IsSuccessful = true });
+            await _repository.SaveRotationPolicyAsync(new RotationPolicy { ScheduleId = schedule.Id });
+            await _repository.CreateBackupJobAsync(new BackupJob { ScheduleId = schedule.Id });
+
+            await _repository.DeleteScheduleAsync(schedule.Id);
+
+            (await _repository.GetScheduleAsync(schedule.Id)).Should().BeNull();
+            (await CountRowsAsync("BackupResults", "ScheduleId", schedule.Id)).Should().Be(0);
+            (await CountRowsAsync("RestoreVerifications", "BackupResultId", result.Id)).Should().Be(0);
+            (await CountRowsAsync("RotationPolicies", "ScheduleId", schedule.Id)).Should().Be(0);
+            (await CountRowsAsync("BackupJobs", "ScheduleId", schedule.Id)).Should().Be(0);
+        }
+
+        private static BackupSchedule CreateSchedule() => new()
+        {
+            Id = Guid.NewGuid(),
+            Name = $"Schedule-{Guid.NewGuid()}",
+            DatabasePath = "/path/to/db",
+            CronExpression = "* * * * *",
+            CreatedAt = DateTime.UtcNow,
+            LastModifiedAt = DateTime.UtcNow
+        };
+
+        private static BackupResult CreateBackupResult(Guid scheduleId) => new()
+        {
+            Id = Guid.NewGuid(),
+            ScheduleId = scheduleId,
+            BackupJobId = Guid.NewGuid(),
+            StartedAt = DateTime.UtcNow
+        };
+
+        private async Task<int> CountRowsAsync(string table, string column, Guid id)
+        {
+            using var connection = new SqliteConnection(_connectionString);
+            await connection.OpenAsync();
+            using var command = connection.CreateCommand();
+            command.CommandText = $"SELECT COUNT(*) FROM {table} WHERE {column}=@id";
+            command.Parameters.AddWithValue("@id", id.ToString());
+            return Convert.ToInt32(await command.ExecuteScalarAsync());
+        }
     }
 }

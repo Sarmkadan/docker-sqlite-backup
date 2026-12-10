@@ -117,10 +117,17 @@ public class BackupRepository : IBackupRepository
         using var connection = new SqliteConnection(_connectionString);
         await connection.OpenAsync();
 
-        using var command = connection.CreateCommand();
-        command.CommandText = "DELETE FROM BackupSchedules WHERE Id=@id";
-        command.Parameters.AddWithValue("@id", scheduleId.ToString());
-        await command.ExecuteNonQueryAsync();
+        // Dependents are removed explicitly, child rows first, because existing databases
+        // were created without ON DELETE CASCADE.
+        using var transaction = connection.BeginTransaction();
+        await DeleteRowsAsync(connection, transaction,
+            "DELETE FROM RestoreVerifications WHERE BackupResultId IN (SELECT Id FROM BackupResults WHERE ScheduleId=@id)",
+            scheduleId);
+        await DeleteRowsAsync(connection, transaction, "DELETE FROM BackupResults WHERE ScheduleId=@id", scheduleId);
+        await DeleteRowsAsync(connection, transaction, "DELETE FROM RotationPolicies WHERE ScheduleId=@id", scheduleId);
+        await DeleteRowsAsync(connection, transaction, "DELETE FROM BackupJobs WHERE ScheduleId=@id", scheduleId);
+        await DeleteRowsAsync(connection, transaction, "DELETE FROM BackupSchedules WHERE Id=@id", scheduleId);
+        transaction.Commit();
     }
 
     public async Task<BackupSchedule?> GetScheduleAsync(Guid scheduleId)
@@ -219,13 +226,22 @@ public class BackupRepository : IBackupRepository
 
     public async Task DeleteBackupResultAsync(Guid resultId)
     {
-        ArgumentNullException.ThrowIfNull(resultId);
         using var connection = new SqliteConnection(_connectionString);
         await connection.OpenAsync();
 
+        // Verifications reference the result, so they are removed first within the same transaction.
+        using var transaction = connection.BeginTransaction();
+        await DeleteRowsAsync(connection, transaction, "DELETE FROM RestoreVerifications WHERE BackupResultId=@id", resultId);
+        await DeleteRowsAsync(connection, transaction, "DELETE FROM BackupResults WHERE Id=@id", resultId);
+        transaction.Commit();
+    }
+
+    private static async Task DeleteRowsAsync(SqliteConnection connection, SqliteTransaction transaction, string commandText, Guid id)
+    {
         using var command = connection.CreateCommand();
-        command.CommandText = "DELETE FROM BackupResults WHERE Id=@id";
-        command.Parameters.AddWithValue("@id", resultId.ToString());
+        command.Transaction = transaction;
+        command.CommandText = commandText;
+        command.Parameters.AddWithValue("@id", id.ToString());
         await command.ExecuteNonQueryAsync();
     }
 
