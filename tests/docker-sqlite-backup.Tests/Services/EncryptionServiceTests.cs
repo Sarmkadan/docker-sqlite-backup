@@ -13,6 +13,7 @@ namespace DockerSqliteBackup.Tests.Services;
 /// Unit tests for <see cref="EncryptionService"/> that verify encryption functionality including key generation,
 /// validation, status reporting, and file encryption/decryption operations.
 /// </summary>
+[Collection(EncryptionKeyEnvironmentCollection.Name)]
 public class EncryptionServiceTests : IAsyncLifetime
 {
 	/// <summary>

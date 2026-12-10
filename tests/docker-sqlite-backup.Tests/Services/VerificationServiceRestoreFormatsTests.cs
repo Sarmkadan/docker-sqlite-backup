@@ -17,6 +17,7 @@ namespace DockerSqliteBackup.Tests.Services;
 /// <summary>
 /// Contains tests for the restore formats handled by <see cref="VerificationService.RestoreToTemporaryAsync"/>.
 /// </summary>
+[Collection(EncryptionKeyEnvironmentCollection.Name)]
 public class VerificationServiceRestoreFormatsTests : IDisposable
 {
     private const int ExpectedRowCount = 2;

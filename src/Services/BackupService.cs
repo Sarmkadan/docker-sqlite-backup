@@ -474,7 +474,26 @@ public sealed class BackupService : IBackupService
 
     private async Task<string> EncryptBackupIfNeededAsync(string backupPath)
     {
-        var encryptionKey = ResolveEncryptionKey();
+        string? encryptionKey;
+        try
+        {
+            encryptionKey = ResolveEncryptionKey();
+        }
+        catch (ConfigurationException)
+        {
+            // Fail closed: the plaintext snapshot must never be stored or uploaded when encryption is required.
+            try
+            {
+                File.Delete(backupPath);
+            }
+            catch (Exception deleteEx) when (deleteEx is IOException or UnauthorizedAccessException)
+            {
+                _logger.LogError(deleteEx, "Failed to delete plaintext snapshot {BackupPath} after encryption key check failed", backupPath);
+            }
+
+            throw;
+        }
+
         if (encryptionKey is null)
             return backupPath;
 
@@ -513,27 +532,30 @@ public sealed class BackupService : IBackupService
     /// The key is sourced from the <c>BACKUP_ENCRYPTION_KEY</c> environment variable first,
     /// then from <see cref="AppSettings.EncryptionKey"/> in configuration.
     /// </summary>
+    /// <exception cref="ConfigurationException">Thrown when encryption is enabled but no valid key is available.
+    /// The message names the missing or invalid key source and never includes the key value.</exception>
     private string? ResolveEncryptionKey()
     {
         if (!_appSettings.EnableEncryption)
             return null;
 
-        var key = Environment.GetEnvironmentVariable(BackupConstants.EncryptionKeyEnvironmentVariable)
-                  ?? _appSettings.EncryptionKey;
+        var envKey = Environment.GetEnvironmentVariable(BackupConstants.EncryptionKeyEnvironmentVariable);
+        var key = envKey ?? _appSettings.EncryptionKey;
 
         if (string.IsNullOrWhiteSpace(key))
         {
-            _logger.LogWarning(
-                "Encryption is enabled but no key was found. " +
-                "Set BACKUP_ENCRYPTION_KEY or AppSettings__EncryptionKey. Skipping encryption.");
-            return null;
+            throw new ConfigurationException(nameof(AppSettings.EncryptionKey),
+                $"Encryption is enabled but no key is configured. Set {BackupConstants.EncryptionKeyEnvironmentVariable} " +
+                $"or {nameof(AppSettings.EncryptionKey)} to a Base64-encoded 32-byte key. The backup was not stored.");
         }
 
         if (!EncryptionUtility.IsValidKey(key))
         {
-            _logger.LogError(
-                "Encryption key is invalid (must be a Base64-encoded 32-byte value). Skipping encryption.");
-            return null;
+            var source = envKey is not null
+                ? BackupConstants.EncryptionKeyEnvironmentVariable
+                : nameof(AppSettings.EncryptionKey);
+            throw new ConfigurationException(nameof(AppSettings.EncryptionKey),
+                $"The encryption key from {source} is invalid: it must be a Base64-encoded 32-byte value. The backup was not stored.");
         }
 
         return key;

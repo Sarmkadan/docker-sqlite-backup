@@ -1,13 +1,15 @@
 #nullable enable
 // Author: Vladyslav Zaiets
 
+using DockerSqliteBackup.Constants;
+using DockerSqliteBackup.Utilities;
 using Microsoft.Extensions.Options;
 
 namespace DockerSqliteBackup.Configuration;
 
 /// <summary>
 /// Validates the startup-critical <see cref="AppSettings"/> values (schedule check interval, local backup
-/// directory, and gzip compression level). Runs when the host starts, so an invalid configuration fails fast with
+/// directory, gzip compression level, and encryption key when encryption is enabled). Runs when the host starts, so an invalid configuration fails fast with
 /// an <see cref="OptionsValidationException"/> naming the offending property.
 /// </summary>
 public sealed class AppSettingsOptionsValidator : IValidateOptions<AppSettings>
@@ -33,9 +35,40 @@ public sealed class AppSettingsOptionsValidator : IValidateOptions<AppSettings>
                 $"{nameof(AppSettings.CompressionLevel)} must be between 0 and 9, but was {options.CompressionLevel}.");
         }
 
+        ValidateEncryptionKey(options, failures);
+
         return failures.Count == 0
             ? ValidateOptionsResult.Success
             : ValidateOptionsResult.Fail(failures);
+    }
+
+    private static void ValidateEncryptionKey(AppSettings options, List<string> failures)
+    {
+        if (!options.EnableEncryption)
+        {
+            return;
+        }
+
+        // Same precedence as BackupService: the environment variable wins over configuration.
+        var envKey = Environment.GetEnvironmentVariable(BackupConstants.EncryptionKeyEnvironmentVariable);
+        var key = envKey ?? options.EncryptionKey;
+
+        if (string.IsNullOrWhiteSpace(key))
+        {
+            failures.Add(
+                $"{nameof(AppSettings.EnableEncryption)} is true but no encryption key is configured. " +
+                $"Set {BackupConstants.EncryptionKeyEnvironmentVariable} or {nameof(AppSettings.EncryptionKey)} to a Base64-encoded 32-byte key.");
+            return;
+        }
+
+        if (!EncryptionUtility.IsValidKey(key))
+        {
+            var source = envKey is not null
+                ? BackupConstants.EncryptionKeyEnvironmentVariable
+                : nameof(AppSettings.EncryptionKey);
+            failures.Add(
+                $"The encryption key from {source} is invalid: it must be a Base64-encoded 32-byte value.");
+        }
     }
 
     private static void ValidateBackupDirectory(string? directory, List<string> failures)

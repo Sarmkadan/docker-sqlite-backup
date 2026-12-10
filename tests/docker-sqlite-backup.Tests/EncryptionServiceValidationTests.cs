@@ -7,6 +7,7 @@ using Xunit;
 
 namespace DockerSqliteBackup.Tests;
 
+[Collection(EncryptionKeyEnvironmentCollection.Name)]
 public class EncryptionServiceValidationTests : IDisposable
 {
     private const string EnvKeyName = "BACKUP_ENCRYPTION_KEY";
