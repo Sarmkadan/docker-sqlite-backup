@@ -401,13 +401,6 @@ public class BackupWorker : BackgroundService
             _logger.LogWarning("Skipping rotation for schedule {ScheduleId} due to verification failure", schedule.Id);
         }
 
-        await _eventPublisher.PublishAsync(new RestoreVerificationCompletedEvent
-        {
-            BackupResultId = result.Id,
-            IsValid = verification.IsSuccessful,
-            ValidationMessage = verification.StatusMessage
-        }, cancellationToken);
-
         return verification.IsSuccessful;
     }
 

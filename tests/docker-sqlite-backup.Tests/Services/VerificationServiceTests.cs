@@ -2,6 +2,7 @@ using System.IO.Compression;
 using DockerSqliteBackup.Configuration;
 using DockerSqliteBackup.Data;
 using DockerSqliteBackup.Domain;
+using DockerSqliteBackup.Events;
 using DockerSqliteBackup.Services;
 using Microsoft.Data.Sqlite;
 using Microsoft.Extensions.Logging;
@@ -300,6 +301,140 @@ public class VerificationServiceTests : IDisposable
 
         // Assert
         Assert.False(Directory.Exists(tempDir));
+    }
+
+    [Fact]
+    public async Task VerifyBackupAsync_SuccessfulVerification_RemovesTemporaryDirectory()
+    {
+        // Arrange
+        var backup = CreateBackup(_testDbPath);
+
+        // Act
+        var saved = await VerifyAndCaptureSavedAsync(backup);
+
+        // Assert
+        Assert.True(saved.IsSuccessful);
+        AssertTemporaryDirectoryRemoved(saved);
+    }
+
+    [Fact]
+    public async Task VerifyBackupAsync_CorruptedFile_RemovesTemporaryDirectory()
+    {
+        // Arrange
+        var corruptedPath = Path.Combine(_tempDirectory, "corrupted-cleanup.db");
+        CreateCorruptedDatabase(corruptedPath);
+        var backup = CreateBackup(corruptedPath);
+
+        // Act
+        var saved = await VerifyAndCaptureSavedAsync(backup);
+
+        // Assert
+        Assert.False(saved.IsSuccessful);
+        AssertTemporaryDirectoryRemoved(saved);
+    }
+
+    [Fact]
+    public async Task VerifyBackupAsync_MissingFile_LeavesNoTemporaryDirectory()
+    {
+        // Arrange
+        var backup = CreateBackup(Path.Combine(_tempDirectory, "missing-cleanup.db"));
+
+        // Act
+        var saved = await VerifyAndCaptureSavedAsync(backup);
+
+        // Assert
+        Assert.False(saved.IsSuccessful);
+        AssertTemporaryDirectoryRemoved(saved);
+    }
+
+    [Fact]
+    public async Task VerifyBackupAsync_SuccessfulVerification_PublishesExactlyOneEvent()
+    {
+        // Arrange
+        var publisher = new Mock<IBackupEventPublisher>();
+        var service = CreateServiceWithPublisher(publisher.Object);
+        var backup = CreateBackup(_testDbPath);
+
+        // Act
+        var result = await service.VerifyBackupAsync(backup);
+
+        // Assert
+        Assert.True(result.IsSuccessful);
+        publisher.Verify(
+            p => p.PublishAsync(It.IsAny<BackupEvent>(), It.IsAny<CancellationToken>()),
+            Times.Once);
+        publisher.Verify(
+            p => p.PublishAsync(It.Is<BackupEvent>(e => e is RestoreVerificationCompletedEvent), It.IsAny<CancellationToken>()),
+            Times.Once);
+    }
+
+    [Fact]
+    public async Task VerifyBackupAsync_CorruptedFile_PublishesExactlyOneFailedEvent()
+    {
+        // Arrange
+        var publisher = new Mock<IBackupEventPublisher>();
+        var service = CreateServiceWithPublisher(publisher.Object);
+        var corruptedPath = Path.Combine(_tempDirectory, "corrupted-events.db");
+        CreateCorruptedDatabase(corruptedPath);
+        var backup = CreateBackup(corruptedPath);
+
+        // Act
+        var result = await service.VerifyBackupAsync(backup);
+
+        // Assert
+        Assert.False(result.IsSuccessful);
+        publisher.Verify(
+            p => p.PublishAsync(It.IsAny<BackupEvent>(), It.IsAny<CancellationToken>()),
+            Times.Once);
+        publisher.Verify(
+            p => p.PublishAsync(It.Is<BackupEvent>(e => e is RestoreVerificationFailedEvent), It.IsAny<CancellationToken>()),
+            Times.Once);
+    }
+
+    private static BackupResult CreateBackup(string backupFilePath)
+    {
+        return new BackupResult
+        {
+            Id = Guid.NewGuid(),
+            BackupFilePath = backupFilePath,
+            Checksum = File.Exists(backupFilePath) ? CalculateSha256(backupFilePath) : "test",
+            Status = (int)Constants.BackupStatus.Success
+        };
+    }
+
+    private VerificationService CreateServiceWithPublisher(IBackupEventPublisher publisher)
+    {
+        return new VerificationService(
+            _mockRepository.Object,
+            _mockAppSettings.Object,
+            _mockLogger.Object,
+            publisher);
+    }
+
+    private async Task<RestoreVerification> VerifyAndCaptureSavedAsync(BackupResult backup)
+    {
+        RestoreVerification? saved = null;
+        _mockRepository
+            .Setup(x => x.SaveRestoreVerificationAsync(It.IsAny<RestoreVerification>()))
+            .Callback<RestoreVerification>(v => saved = v);
+
+        await _verificationService.VerifyBackupAsync(backup);
+
+        Assert.NotNull(saved);
+        return saved!;
+    }
+
+    private static void AssertTemporaryDirectoryRemoved(RestoreVerification verification)
+    {
+        if (string.IsNullOrEmpty(verification.TemporaryDirectory))
+        {
+            return;
+        }
+
+        Assert.StartsWith("sqlite-verify-", Path.GetFileName(verification.TemporaryDirectory));
+        Assert.False(
+            Directory.Exists(verification.TemporaryDirectory),
+            $"Temporary directory survived verification: {verification.TemporaryDirectory}");
     }
 
     public void Dispose()

@@ -325,7 +325,7 @@ So `.sqlite`, `.sqlite.gz`, `.sqlite.enc`, `.sqlite.enc.gz` and `.sqlite.gz.enc`
 
 ### Known limitations
 
-- **Temporary directories are not removed.** `VerifyBackupAsync` stores the restored file path, not the directory, in `RestoreVerification.TemporaryDirectory`. The `finally` block checks that value with `Directory.Exists`, so the check is always false and the directory is left behind. If `RestoreToTemporaryAsync` throws, the directory is also left behind, because the property is never set in that case.
+- **Temporary directories are left behind when restore throws.** After `RestoreToTemporaryAsync` returns, `VerifyBackupAsync` records the directory of the restored file in `RestoreVerification.TemporaryDirectory` and deletes it in the `finally` block, so successful, corrupted and missing-file verifications leave nothing behind. `RestoreToTemporaryAsync` creates its `sqlite-verify-<guid>` directory before it writes anything, and it does not return that path when it throws. If it throws midway (for example, an encrypted backup with no key configured), the directory and any partial layers stay under the system temp path, and `TemporaryDirectory` stays empty.
 - **Record counts can be silently zero.** If listing or counting tables fails, `CountRecordsAsync` logs a warning and returns `0`. A `RecordCount` of `0` does not prove the database is empty.
 
 ## AuditLogger

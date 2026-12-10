@@ -104,10 +104,12 @@ public sealed class VerificationService : IVerificationService
             }
 
             // Restore to temporary location
+            cancellationToken.ThrowIfCancellationRequested();
             var tempPath = await RestoreToTemporaryAsync(backup);
-            verification.TemporaryDirectory = tempPath;
+            verification.TemporaryDirectory = Path.GetDirectoryName(tempPath) ?? string.Empty;
 
             // Perform integrity check
+            cancellationToken.ThrowIfCancellationRequested();
             var (isValid, errors) = await PerformIntegrityCheckAsync(tempPath);
             verification.IntegrityCheckPassed = isValid;
             verification.IntegrityCheckErrors = errors;
@@ -121,6 +123,7 @@ public sealed class VerificationService : IVerificationService
             }
 
             // Get database statistics
+            cancellationToken.ThrowIfCancellationRequested();
             var fileInfo = new FileInfo(tempPath);
             verification.DatabaseSizeBytes = fileInfo.Length;
             verification.RecordCount = await CountRecordsAsync(tempPath);
@@ -128,6 +131,8 @@ public sealed class VerificationService : IVerificationService
             verification.MarkCompleted(true, VerificationSuccessMessage);
             _logger.LogInformation("Backup verification completed successfully for {BackupId}", backup.Id);
 
+            // Events are published without the caller's token so a cancellation after the outcome is known
+            // cannot skip the event or the verification row that is saved below.
             if (_eventPublisher is not null)
             {
                 await _eventPublisher.PublishAsync(
@@ -137,7 +142,7 @@ public sealed class VerificationService : IVerificationService
                         IsValid = true,
                         ValidationMessage = verification.StatusMessage
                     },
-                    cancellationToken);
+                    CancellationToken.None);
             }
         }
         catch (Exception ex)
@@ -163,7 +168,7 @@ public sealed class VerificationService : IVerificationService
                         FailureStage = failureStage,
                         ExceptionMessage = ex.Message
                     },
-                    cancellationToken);
+                    CancellationToken.None);
             }
         }
         finally
@@ -173,6 +178,8 @@ public sealed class VerificationService : IVerificationService
             {
                 if (!string.IsNullOrEmpty(verification.TemporaryDirectory) && Directory.Exists(verification.TemporaryDirectory))
                 {
+                    // Release pooled connections so the restored file is not held open (required on Windows).
+                    SqliteConnection.ClearAllPools();
                     await CleanupTemporaryFilesAsync(verification.TemporaryDirectory);
                 }
             }
