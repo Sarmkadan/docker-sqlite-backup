@@ -103,14 +103,31 @@ public sealed class VerificationService : IVerificationService
                     backup.Id);
             }
 
-            // Restore to temporary location
+            // Restore to temporary location; any non-cancellation failure is classified as a restore failure
             cancellationToken.ThrowIfCancellationRequested();
-            var tempPath = await RestoreToTemporaryAsync(backup);
+            string tempPath;
+            try
+            {
+                tempPath = await RestoreToTemporaryAsync(backup);
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                throw new RestoreVerificationFailedException(ex.Message, backup.Id, null, ex);
+            }
             verification.TemporaryDirectory = Path.GetDirectoryName(tempPath) ?? string.Empty;
 
-            // Perform integrity check
+            // Perform integrity check; any non-cancellation failure is classified as an integrity check failure
             cancellationToken.ThrowIfCancellationRequested();
-            var (isValid, errors) = await PerformIntegrityCheckAsync(tempPath);
+            (bool isValid, string? errors) integrityResult;
+            try
+            {
+                integrityResult = await PerformIntegrityCheckAsync(tempPath);
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                throw new IntegrityCheckFailedException(ex.Message, backup.Id, null, ex);
+            }
+            var (isValid, errors) = integrityResult;
             verification.IntegrityCheckPassed = isValid;
             verification.IntegrityCheckErrors = errors;
 
