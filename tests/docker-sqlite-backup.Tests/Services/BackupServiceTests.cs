@@ -9,6 +9,7 @@ using System.Threading.Tasks;
 using DockerSqliteBackup.Configuration;
 using DockerSqliteBackup.Data;
 using DockerSqliteBackup.Domain;
+using DockerSqliteBackup.Exceptions;
 using DockerSqliteBackup.Services;
 using FluentAssertions;
 using Microsoft.Data.Sqlite;
@@ -202,6 +203,188 @@ namespace DockerSqliteBackup.Tests
                 {
                     await writeTask;
                 }
+            }
+        }
+
+        [Fact]
+        public async Task ExecuteBackupAsync_SourcePathContainingSemicolonAndEquals_BacksUpCorrectly()
+        {
+            // Arrange
+            var scheduleName = $"semicolon-{Guid.NewGuid():N}";
+            var directory = Path.Combine(_testDirectory, "semi;colon=dir");
+            Directory.CreateDirectory(directory);
+            var databasePath = Path.Combine(directory, "test.db");
+            CreateWalDatabase(databasePath);
+            var schedule = CreateLocalSchedule(scheduleName, databasePath);
+            AllowResultPersistence();
+
+            try
+            {
+                // Act
+                var result = await _backupService.ExecuteBackupAsync(schedule, CancellationToken.None);
+
+                // Assert
+                result.Status.Should().Be((int)DockerSqliteBackup.Constants.BackupStatus.Success);
+                CountItems(result.BackupFilePath!, "Initial%").Should().Be(3);
+            }
+            finally
+            {
+                DeleteBackupDirectory(scheduleName);
+            }
+        }
+
+        [Fact]
+        public async Task ExecuteBackupAsync_WalSourceWithUncheckpointedCommits_IncludesCommittedRows()
+        {
+            // Arrange
+            var scheduleName = $"wal-{Guid.NewGuid():N}";
+            CreateWalDatabase(_dbPath);
+            var schedule = CreateLocalSchedule(scheduleName, _dbPath);
+            AllowResultPersistence();
+
+            // Keep a writer open with auto-checkpointing disabled so the committed rows exist only in the -wal file.
+            using var writer = new SqliteConnection(UnpooledConnectionString(_dbPath));
+            writer.Open();
+            using (var pragma = writer.CreateCommand())
+            {
+                pragma.CommandText = "PRAGMA wal_autocheckpoint = 0;";
+                pragma.ExecuteNonQuery();
+            }
+            using (var insert = writer.CreateCommand())
+            {
+                insert.CommandText = "INSERT INTO Items (Value) VALUES ('WalOnly1'), ('WalOnly2');";
+                insert.ExecuteNonQuery();
+            }
+            new FileInfo(_dbPath + "-wal").Length.Should().BeGreaterThan(0);
+
+            try
+            {
+                // Act
+                var result = await _backupService.ExecuteBackupAsync(schedule, CancellationToken.None);
+
+                // Assert
+                result.Status.Should().Be((int)DockerSqliteBackup.Constants.BackupStatus.Success);
+                CountItems(result.BackupFilePath!, "WalOnly%").Should().Be(2);
+                CountItems(result.BackupFilePath!, "%").Should().Be(5);
+            }
+            finally
+            {
+                DeleteBackupDirectory(scheduleName);
+            }
+        }
+
+        [Fact]
+        public async Task ExecuteBackupAsync_NonSqliteSource_ThrowsAndLeavesNoBackupFile()
+        {
+            // Arrange
+            var scheduleName = $"non-sqlite-{Guid.NewGuid():N}";
+            var sourcePath = Path.Combine(_testDirectory, "not-a-database.db");
+            File.WriteAllText(sourcePath, new string('x', 8192));
+            var schedule = CreateLocalSchedule(scheduleName, sourcePath);
+            AllowResultPersistence();
+
+            try
+            {
+                // Act
+                Func<Task> act = () => _backupService.ExecuteBackupAsync(schedule, CancellationToken.None);
+
+                // Assert
+                await act.Should().ThrowAsync<DatabaseAccessException>();
+                var backupDirectory = BackupDirectoryFor(scheduleName);
+                var leftovers = Directory.Exists(backupDirectory)
+                    ? Directory.GetFiles(backupDirectory)
+                    : Array.Empty<string>();
+                leftovers.Should().BeEmpty();
+            }
+            finally
+            {
+                DeleteBackupDirectory(scheduleName);
+            }
+        }
+
+        [Fact]
+        public async Task ExecuteBackupAsync_CompletedBackup_CanBeOpenedExclusively()
+        {
+            // Arrange
+            var scheduleName = $"exclusive-{Guid.NewGuid():N}";
+            CreateWalDatabase(_dbPath);
+            var schedule = CreateLocalSchedule(scheduleName, _dbPath);
+            AllowResultPersistence();
+
+            try
+            {
+                // Act
+                var result = await _backupService.ExecuteBackupAsync(schedule, CancellationToken.None);
+
+                // Assert: no connection from the backup pipeline may still hold the file
+                using var exclusive = new FileStream(result.BackupFilePath!, FileMode.Open, FileAccess.Read, FileShare.None);
+                exclusive.Length.Should().BeGreaterThan(0);
+            }
+            finally
+            {
+                DeleteBackupDirectory(scheduleName);
+            }
+        }
+
+        private static string UnpooledConnectionString(string dataSource) =>
+            new SqliteConnectionStringBuilder { DataSource = dataSource, Pooling = false }.ConnectionString;
+
+        private static void CreateWalDatabase(string databasePath)
+        {
+            if (File.Exists(databasePath))
+            {
+                File.Delete(databasePath);
+            }
+
+            // Closing the only connection checkpoints the WAL and removes the -wal file.
+            using var connection = new SqliteConnection(UnpooledConnectionString(databasePath));
+            connection.Open();
+            using var command = connection.CreateCommand();
+            command.CommandText = @"
+                PRAGMA journal_mode=WAL;
+                CREATE TABLE Items (Id INTEGER PRIMARY KEY AUTOINCREMENT, Value TEXT NOT NULL);
+                INSERT INTO Items (Value) VALUES ('Initial1'), ('Initial2'), ('Initial3');
+            ";
+            command.ExecuteNonQuery();
+        }
+
+        private static long CountItems(string backupFilePath, string valuePattern)
+        {
+            using var connection = new SqliteConnection(UnpooledConnectionString(backupFilePath));
+            connection.Open();
+            using var command = connection.CreateCommand();
+            command.CommandText = "SELECT COUNT(*) FROM Items WHERE Value LIKE $pattern;";
+            command.Parameters.AddWithValue("$pattern", valuePattern);
+            return (long)command.ExecuteScalar()!;
+        }
+
+        private BackupSchedule CreateLocalSchedule(string name, string databasePath) => new BackupSchedule
+        {
+            Id = Guid.NewGuid(),
+            Name = name,
+            DatabasePath = databasePath,
+            CronExpression = "* * * * *",
+            CreatedAt = DateTime.UtcNow,
+            LastModifiedAt = DateTime.UtcNow,
+            BackupMode = (int)DockerSqliteBackup.Constants.BackupMode.Full,
+            StorageConfiguration = new LocalStorageConfiguration()
+        };
+
+        private void AllowResultPersistence()
+        {
+            _repositoryMock.Setup(r => r.CreateBackupResultAsync(It.IsAny<BackupResult>()))
+                .ReturnsAsync((BackupResult result) => result);
+        }
+
+        private static string BackupDirectoryFor(string scheduleName) =>
+            Path.Combine(AppContext.BaseDirectory, DockerSqliteBackup.Constants.BackupConstants.BackupsDirectoryName, scheduleName);
+
+        private static void DeleteBackupDirectory(string scheduleName)
+        {
+            var directory = BackupDirectoryFor(scheduleName);
+            if (Directory.Exists(directory))
+            {
+                Directory.Delete(directory, recursive: true);
             }
         }
     }

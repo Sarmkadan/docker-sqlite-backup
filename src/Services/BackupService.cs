@@ -269,76 +269,95 @@ public sealed class BackupService : IBackupService
 
     /// <summary>
     /// Copies a SQLite database using the Online Backup API, which guarantees a consistent
-    /// snapshot even when the source database has active writers in WAL mode.
-    /// Falls back to File.Copy only if the backup API call fails (e.g., non-SQLite file).
+    /// snapshot even when the source database has active writers in WAL mode. BUSY, LOCKED,
+    /// IOERR and NOTFOUND failures are retried with bounded exponential backoff and jitter;
+    /// the partial destination is deleted before every new attempt. Any other failure, or
+    /// retries running out, throws <see cref="DatabaseAccessException"/> and leaves no destination file.
     /// </summary>
     private async Task SafeCopyDatabaseAsync(string sourcePath, string destinationPath)
     {
-        try
-        {
-            using var source = new SqliteConnection($"Data Source={sourcePath};Mode=ReadOnly");
-            using var destination = new SqliteConnection($"Data Source={destinationPath}");
-            await source.OpenAsync();
-            await destination.OpenAsync();
-            source.BackupDatabase(destination);
-            _logger.LogDebug("Database backed up using SQLite Online Backup API");
-        }
-        catch (SqliteException ex) when (ex.SqliteErrorCode == BackupConstants.SqliteErrorBusy ||
-                                         ex.SqliteErrorCode == BackupConstants.SqliteErrorLocked ||
-                                         ex.SqliteErrorCode == BackupConstants.SqliteErrorIoErr ||
-                                         ex.SqliteErrorCode == BackupConstants.SqliteErrorNotFound)
-        {
-            // Handle database locked errors with retry logic
-            _logger.LogWarning(ex, "Database is locked (SQLITE_BUSY/SQLITE_LOCKED), attempting retry with bounded backoff");
-            await RetryDatabaseCopyAsync(sourcePath, destinationPath);
-        }
-        catch (SqliteException ex) when (ex.SqliteErrorCode == BackupConstants.SqliteErrorCorrupt)
-        {
-            // Database is corrupt - cannot recover from this
-            _logger.LogError(ex, "Database file is corrupt (SQLITE_CORRUPT), cannot create backup");
-            throw new DatabaseAccessException($"Database file is corrupt and cannot be backed up: {sourcePath}", ex);
-        }
-        catch (SqliteException ex)
-        {
-            // Other SQLite errors - fall back to file copy
-            _logger.LogWarning(ex, "SQLite backup API failed, falling back to file copy");
-            File.Copy(sourcePath, destinationPath, overwrite: true);
-        }
-    }
-
-    /// <summary>
-    /// Retries database copy operation with bounded exponential backoff and jitter
-    /// </summary>
-    private async Task RetryDatabaseCopyAsync(string sourcePath, string destinationPath, int maxRetries = BackupConstants.DatabaseCopyMaxRetries)
-    {
-        var lastException = default(Exception);
-        var random = new Random();
-
-        for (int attempt = 0; attempt <= maxRetries; attempt++)
+        for (var attempt = 0; ; attempt++)
         {
             try
             {
-                File.Copy(sourcePath, destinationPath, overwrite: true);
-                _logger.LogDebug("Database copied successfully after {Attempt} attempt(s)", attempt + 1);
+                await BackupDatabaseOnceAsync(sourcePath, destinationPath);
+                _logger.LogDebug("Database backed up using SQLite Online Backup API after {Attempt} attempt(s)", attempt + 1);
                 return;
             }
-            catch (IOException ioEx) when (attempt < maxRetries)
+            catch (SqliteException ex)
             {
-                lastException = ioEx;
+                DeletePartialDestination(destinationPath);
+
+                if (ex.SqliteErrorCode == BackupConstants.SqliteErrorCorrupt)
+                {
+                    _logger.LogError(ex, "Database file is corrupt (SQLITE_CORRUPT), cannot create backup");
+                    throw new DatabaseAccessException(sourcePath, ex);
+                }
+
+                if (!IsRetryableCopyError(ex.SqliteErrorCode) || attempt >= BackupConstants.DatabaseCopyMaxRetries)
+                {
+                    _logger.LogError(ex, "SQLite Online Backup API failed (SQLite error {ErrorCode}), cannot create backup",
+                        ex.SqliteErrorCode);
+                    throw new DatabaseAccessException(sourcePath, ex);
+                }
 
                 // Exponential backoff with jitter: base delay * 2^attempt + random jitter
                 var baseDelayMs = BackupConstants.DatabaseCopyRetryBaseDelayMs * (int)Math.Pow(2, attempt);
-                var jitterMs = random.Next(0, BackupConstants.DatabaseCopyRetryJitterExclusiveMaxMs);
+                var jitterMs = Random.Shared.Next(0, BackupConstants.DatabaseCopyRetryJitterExclusiveMaxMs);
                 var delayMs = baseDelayMs + jitterMs;
 
-                _logger.LogWarning(ioEx, "Failed to copy database (attempt {Attempt}/{MaxRetries}), retrying in {DelayMs}ms",
-                    attempt + 1, maxRetries, delayMs);
+                _logger.LogWarning(ex, "Failed to back up database (attempt {Attempt}/{MaxAttempts}), retrying in {DelayMs}ms",
+                    attempt + 1, BackupConstants.DatabaseCopyMaxRetries + 1, delayMs);
 
                 await Task.Delay(delayMs);
             }
         }
+    }
 
-        throw new DatabaseAccessException($"Failed to copy database after {maxRetries} retry attempts", lastException);
+    /// <summary>
+    /// Runs a single Online Backup attempt. The source is opened read-only with a busy timeout
+    /// and both connections are unpooled, so they are fully closed when this method returns.
+    /// </summary>
+    private static async Task BackupDatabaseOnceAsync(string sourcePath, string destinationPath)
+    {
+        var sourceBuilder = new SqliteConnectionStringBuilder
+        {
+            DataSource = sourcePath,
+            Mode = SqliteOpenMode.ReadOnly,
+            Pooling = false
+        };
+        var destinationBuilder = new SqliteConnectionStringBuilder
+        {
+            DataSource = destinationPath,
+            Pooling = false
+        };
+
+        using var source = new SqliteConnection(sourceBuilder.ConnectionString);
+        using var destination = new SqliteConnection(destinationBuilder.ConnectionString);
+        await source.OpenAsync();
+        await destination.OpenAsync();
+
+        using (var busyTimeout = source.CreateCommand())
+        {
+            busyTimeout.CommandText = $"PRAGMA busy_timeout = {BackupConstants.DatabaseCopyBusyTimeoutMs};";
+            await busyTimeout.ExecuteNonQueryAsync();
+        }
+
+        source.BackupDatabase(destination);
+    }
+
+    private static bool IsRetryableCopyError(int sqliteErrorCode) =>
+        sqliteErrorCode == BackupConstants.SqliteErrorBusy ||
+        sqliteErrorCode == BackupConstants.SqliteErrorLocked ||
+        sqliteErrorCode == BackupConstants.SqliteErrorIoErr ||
+        sqliteErrorCode == BackupConstants.SqliteErrorNotFound;
+
+    private static void DeletePartialDestination(string destinationPath)
+    {
+        if (File.Exists(destinationPath))
+        {
+            File.Delete(destinationPath);
+        }
     }
 
     private static string GenerateBackupPath(BackupSchedule schedule, DateTime timestamp)

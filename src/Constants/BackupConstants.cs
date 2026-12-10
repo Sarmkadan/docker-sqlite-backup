@@ -57,6 +57,7 @@ public static class BackupConstants
     public const int DatabaseCopyMaxRetries = 5;
     public const int DatabaseCopyRetryBaseDelayMs = 100;
     public const int DatabaseCopyRetryJitterExclusiveMaxMs = 50;
+    public const int DatabaseCopyBusyTimeoutMs = 5000;
 
     // Backup History
     public const int DefaultBackupHistoryLimit = 10;

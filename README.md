@@ -233,9 +233,9 @@ If a step throws, the result's status is set to `Failed` with the error message 
 
 When the Online Backup API fails, the behavior depends on the SQLite error code:
 
-- `BUSY`, `LOCKED`, `IOERR`, or `NOTFOUND`: the copy is retried with bounded exponential backoff and jitter. After the retries run out, `DatabaseAccessException` is thrown.
+- `BUSY`, `LOCKED`, `IOERR`, or `NOTFOUND`: the Online Backup API call is retried from the start with bounded exponential backoff and jitter. The source connection waits up to `DatabaseCopyBusyTimeoutMs` for locks. A partial destination file is deleted before each retry. After the retries run out, `DatabaseAccessException` is thrown.
 - `CORRUPT`: `DatabaseAccessException` is thrown immediately.
-- Other SQLite errors: the service falls back to `File.Copy`.
+- Other SQLite errors (for example, a source that is not a SQLite file): `DatabaseAccessException` is thrown immediately, and the partial destination file is deleted. The service does not fall back to a raw file copy, because copying a WAL-mode database's main file without its `-wal` file can lose committed transactions.
 
 ### Key public methods
 
