@@ -554,14 +554,16 @@ public sealed class BackupService : IBackupService
             return (backupPath, null);
         }
 
+        var compressedPath = backupPath + BackupConstants.CompressedBackupExtension;
+
         try
         {
-            var compressedPath = backupPath + BackupConstants.CompressedBackupExtension;
             long compressedFileSize = 0;
+            var gzipLevel = ToGZipCompressionLevel(_appSettings.CompressionLevel);
 
             await using (var sourceStream = File.OpenRead(backupPath))
             await using (var compressedStream = File.Create(compressedPath))
-            await using (var gzipStream = new GZipStream(compressedStream, (CompressionLevel)_appSettings.CompressionLevel))
+            await using (var gzipStream = new GZipStream(compressedStream, gzipLevel))
             {
                 await sourceStream.CopyToAsync(gzipStream);
             }
@@ -584,8 +586,34 @@ public sealed class BackupService : IBackupService
         }
         catch (Exception ex) when (ex is not BackupException and not ArgumentException)
         {
+            // Remove the partially written .gz so it is not left behind as an orphan next to the backup.
+            try
+            {
+                File.Delete(compressedPath);
+            }
+            catch (Exception cleanupEx) when (cleanupEx is IOException or UnauthorizedAccessException)
+            {
+                _logger.LogWarning(cleanupEx, "Failed to remove partial compressed file {CompressedPath}", compressedPath);
+            }
+
             _logger.LogWarning(ex, "Failed to compress backup file {BackupPath}, continuing with uncompressed version", backupPath);
             return (backupPath, null); // Return original path if compression fails
         }
     }
+
+    /// <summary>
+    /// Maps the 0-9 compression level from <see cref="AppSettings.CompressionLevel"/> to the
+    /// <see cref="CompressionLevel"/> accepted by <see cref="GZipStream"/>.
+    /// </summary>
+    /// <param name="level">The configured level, 0 (none) through 9 (smallest output).</param>
+    /// <returns>0 maps to NoCompression, 1-3 to Fastest, 4-6 to Optimal, and 7-9 to SmallestSize.</returns>
+    /// <exception cref="System.ArgumentOutOfRangeException">Thrown when <paramref name="level"/> is outside 0-9.</exception>
+    private static CompressionLevel ToGZipCompressionLevel(int level) => level switch
+    {
+        0 => CompressionLevel.NoCompression,
+        >= 1 and <= 3 => CompressionLevel.Fastest,
+        >= 4 and <= 6 => CompressionLevel.Optimal,
+        >= 7 and <= 9 => CompressionLevel.SmallestSize,
+        _ => throw new System.ArgumentOutOfRangeException(nameof(level), level, "Compression level must be between 0 and 9.")
+    };
 }

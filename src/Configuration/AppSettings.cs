@@ -120,8 +120,9 @@ public class AppSettings
     public bool DryRun { get; set; } = false;
 
     /// <summary>
-    /// Gets or sets the compression level for gzip compression (1-9, where 1 is fastest and 9 is best compression).
-    /// Default is 6 (balanced compression).
+    /// Gets or sets the compression level for gzip compression, from 0 to 9. 0 stores data without compression,
+    /// 1-3 are fastest, 4-6 are balanced, and 7-9 produce the smallest output. Values outside 0-9 fail validation
+    /// at startup. Default is 6.
     /// </summary>
     public int CompressionLevel { get; set; } = BackupConstants.DefaultCompressionLevel;
     public string[] NotificationEmails { get; set; } = [];

@@ -6,8 +6,8 @@ using Microsoft.Extensions.Options;
 namespace DockerSqliteBackup.Configuration;
 
 /// <summary>
-/// Validates the startup-critical <see cref="AppSettings"/> values (schedule check interval and
-/// local backup directory). Runs when the host starts, so an invalid configuration fails fast with
+/// Validates the startup-critical <see cref="AppSettings"/> values (schedule check interval, local backup
+/// directory, and gzip compression level). Runs when the host starts, so an invalid configuration fails fast with
 /// an <see cref="OptionsValidationException"/> naming the offending property.
 /// </summary>
 public sealed class AppSettingsOptionsValidator : IValidateOptions<AppSettings>
@@ -26,6 +26,12 @@ public sealed class AppSettingsOptionsValidator : IValidateOptions<AppSettings>
         }
 
         ValidateBackupDirectory(options.LocalStoragePath, failures);
+
+        if (options.CompressionLevel is < 0 or > 9)
+        {
+            failures.Add(
+                $"{nameof(AppSettings.CompressionLevel)} must be between 0 and 9, but was {options.CompressionLevel}.");
+        }
 
         return failures.Count == 0
             ? ValidateOptionsResult.Success
