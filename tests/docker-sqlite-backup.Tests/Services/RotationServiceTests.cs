@@ -395,4 +395,197 @@ public class RotationServiceTests
 
 		_loggerMock.Object.LogInformation("Finished {Method}", nameof(GetRotationPolicyAsync_ExistingPolicy_ReturnsPolicy));
 	}
+
+	[Fact]
+	/// <summary>
+	/// Tests that the count rule removes the oldest backups first when 12 backups exceed MaxBackupCount of 10.
+	/// Verifies that exactly the two oldest backups are returned, oldest first, and the newest ones are kept.
+	/// </summary>
+	public async Task GetBackupsForRotationAsync_TwelveBackupsMaxTen_ReturnsTwoOldest()
+	{
+		_loggerMock.Object.LogInformation("Starting {Method}", nameof(GetBackupsForRotationAsync_TwelveBackupsMaxTen_ReturnsTwoOldest));
+
+		var scheduleId = Guid.NewGuid();
+		var policy = new RotationPolicy
+		{
+			ScheduleId = scheduleId,
+			Strategy = (int)RotationStrategy.MaxFileCount,
+			MaxBackupCount = 10,
+			MinimumBackupCount = 3
+		};
+		var backups = Enumerable.Range(0, 12)
+			.Select(i => CreateBackup(scheduleId, DateTime.UtcNow.AddHours(-i), BackupStatus.Success))
+			.ToList();
+		SetupPolicyAndHistory(scheduleId, policy, backups);
+
+		var result = await _sut.GetBackupsForRotationAsync(scheduleId);
+
+		result.Select(b => b.Id).Should().Equal(backups[11].Id, backups[10].Id);
+
+		_loggerMock.Object.LogInformation("Finished {Method}", nameof(GetBackupsForRotationAsync_TwelveBackupsMaxTen_ReturnsTwoOldest));
+	}
+
+	[Fact]
+	/// <summary>
+	/// Tests that the Combined strategy deletes backups past MaxAgeDays and does not delete within-limit backups when the count is under MaxBackupCount.
+	/// Verifies that only the two expired backups are returned.
+	/// </summary>
+	public async Task GetBackupsForRotationAsync_CombinedWithOldBackups_DeletesOnlyExpiredBackups()
+	{
+		_loggerMock.Object.LogInformation("Starting {Method}", nameof(GetBackupsForRotationAsync_CombinedWithOldBackups_DeletesOnlyExpiredBackups));
+
+		var scheduleId = Guid.NewGuid();
+		var policy = new RotationPolicy
+		{
+			ScheduleId = scheduleId,
+			Strategy = (int)RotationStrategy.Combined,
+			MaxBackupCount = 10,
+			MaxAgeDays = 30,
+			MinimumBackupCount = 3
+		};
+		var backups = new List<BackupResult>
+		{
+			CreateBackup(scheduleId, DateTime.UtcNow.AddHours(-1), BackupStatus.Success),
+			CreateBackup(scheduleId, DateTime.UtcNow.AddDays(-2), BackupStatus.Success),
+			CreateBackup(scheduleId, DateTime.UtcNow.AddDays(-5), BackupStatus.Success),
+			CreateBackup(scheduleId, DateTime.UtcNow.AddDays(-10), BackupStatus.Success),
+			CreateBackup(scheduleId, DateTime.UtcNow.AddDays(-45), BackupStatus.Success),
+			CreateBackup(scheduleId, DateTime.UtcNow.AddDays(-60), BackupStatus.Success)
+		};
+		SetupPolicyAndHistory(scheduleId, policy, backups);
+
+		var result = await _sut.GetBackupsForRotationAsync(scheduleId);
+
+		result.Select(b => b.Id).Should().Equal(backups[5].Id, backups[4].Id);
+
+		_loggerMock.Object.LogInformation("Finished {Method}", nameof(GetBackupsForRotationAsync_CombinedWithOldBackups_DeletesOnlyExpiredBackups));
+	}
+
+	[Fact]
+	/// <summary>
+	/// Tests that MaxBackupCount of 0 (unlimited) never deletes backups through the count rule.
+	/// Verifies that no candidates are returned even when many backups exist.
+	/// </summary>
+	public async Task GetBackupsForRotationAsync_MaxBackupCountZero_DeletesNothingByCount()
+	{
+		_loggerMock.Object.LogInformation("Starting {Method}", nameof(GetBackupsForRotationAsync_MaxBackupCountZero_DeletesNothingByCount));
+
+		var scheduleId = Guid.NewGuid();
+		var policy = new RotationPolicy
+		{
+			ScheduleId = scheduleId,
+			Strategy = (int)RotationStrategy.MaxFileCount,
+			MaxBackupCount = 0,
+			MinimumBackupCount = 3
+		};
+		var backups = Enumerable.Range(0, 12)
+			.Select(i => CreateBackup(scheduleId, DateTime.UtcNow.AddHours(-i), BackupStatus.Success))
+			.ToList();
+		SetupPolicyAndHistory(scheduleId, policy, backups);
+
+		var result = await _sut.GetBackupsForRotationAsync(scheduleId);
+
+		result.Should().BeEmpty();
+
+		_loggerMock.Object.LogInformation("Finished {Method}", nameof(GetBackupsForRotationAsync_MaxBackupCountZero_DeletesNothingByCount));
+	}
+
+	[Fact]
+	/// <summary>
+	/// Tests that an unverified oldest backup is skipped under VerifyBeforeDeletion without consuming the count surplus.
+	/// Verifies that the next-oldest verified backups are still selected to bring the count down to MaxBackupCount.
+	/// </summary>
+	public async Task GetBackupsForRotationAsync_VerifyBeforeDeletion_SkipsUnverifiedOldestBackup()
+	{
+		_loggerMock.Object.LogInformation("Starting {Method}", nameof(GetBackupsForRotationAsync_VerifyBeforeDeletion_SkipsUnverifiedOldestBackup));
+
+		var scheduleId = Guid.NewGuid();
+		var policy = new RotationPolicy
+		{
+			ScheduleId = scheduleId,
+			Strategy = (int)RotationStrategy.MaxFileCount,
+			MaxBackupCount = 10,
+			MinimumBackupCount = 3,
+			VerifyBeforeDeletion = true
+		};
+		var backups = Enumerable.Range(0, 12)
+			.Select(i => CreateBackup(
+				scheduleId,
+				DateTime.UtcNow.AddHours(-i),
+				i == 11 ? BackupStatus.Success : BackupStatus.VerifiedSuccess))
+			.ToList();
+		SetupPolicyAndHistory(scheduleId, policy, backups);
+
+		var result = await _sut.GetBackupsForRotationAsync(scheduleId);
+
+		result.Select(b => b.Id).Should().Equal(backups[10].Id, backups[9].Id);
+
+		_loggerMock.Object.LogInformation("Finished {Method}", nameof(GetBackupsForRotationAsync_VerifyBeforeDeletion_SkipsUnverifiedOldestBackup));
+	}
+
+	[Fact]
+	/// <summary>
+	/// Tests that failed backups inside the MinimumBackupCount window are kept under DeleteFailedBackups.
+	/// Verifies that a failed backup outside the window is still deleted.
+	/// </summary>
+	public async Task GetBackupsForRotationAsync_FailedBackupInsideMinimumWindow_IsKept()
+	{
+		_loggerMock.Object.LogInformation("Starting {Method}", nameof(GetBackupsForRotationAsync_FailedBackupInsideMinimumWindow_IsKept));
+
+		var scheduleId = Guid.NewGuid();
+		var policy = new RotationPolicy
+		{
+			ScheduleId = scheduleId,
+			Strategy = (int)RotationStrategy.MaxFileCount,
+			MaxBackupCount = 10,
+			MinimumBackupCount = 3,
+			DeleteFailedBackups = true
+		};
+		var statuses = new[] { BackupStatus.Success, BackupStatus.Failed, BackupStatus.Success, BackupStatus.Failed, BackupStatus.Success };
+		var backups = statuses
+			.Select((status, i) => CreateBackup(scheduleId, DateTime.UtcNow.AddHours(-i), status))
+			.ToList();
+		SetupPolicyAndHistory(scheduleId, policy, backups);
+
+		var result = await _sut.GetBackupsForRotationAsync(scheduleId);
+
+		result.Select(b => b.Id).Should().Equal(backups[3].Id);
+
+		_loggerMock.Object.LogInformation("Finished {Method}", nameof(GetBackupsForRotationAsync_FailedBackupInsideMinimumWindow_IsKept));
+	}
+
+	/// <summary>
+	/// Creates a backup record for rotation tests.
+	/// </summary>
+	/// <param name="scheduleId">The schedule the backup belongs to.</param>
+	/// <param name="startedAt">The UTC start time of the backup.</param>
+	/// <param name="status">The backup status.</param>
+	/// <returns>A new <see cref="BackupResult"/> with a fresh identifier.</returns>
+	private static BackupResult CreateBackup(Guid scheduleId, DateTime startedAt, BackupStatus status)
+	{
+		return new BackupResult
+		{
+			Id = Guid.NewGuid(),
+			ScheduleId = scheduleId,
+			Status = (int)status,
+			BackupFileSizeBytes = 1024,
+			StartedAt = startedAt
+		};
+	}
+
+	/// <summary>
+	/// Configures the mocked repository to return the given policy and backup history for a schedule.
+	/// </summary>
+	/// <param name="scheduleId">The schedule to configure.</param>
+	/// <param name="policy">The rotation policy returned by the repository.</param>
+	/// <param name="backups">The backup history returned by the repository.</param>
+	private void SetupPolicyAndHistory(Guid scheduleId, RotationPolicy policy, List<BackupResult> backups)
+	{
+		_repositoryMock
+			.Setup(r => r.GetRotationPolicyAsync(scheduleId))
+			.ReturnsAsync(policy);
+		_repositoryMock
+			.Setup(r => r.GetBackupHistoryAsync(scheduleId, int.MaxValue))
+			.ReturnsAsync(backups);
+	}
 }

@@ -65,7 +65,7 @@ public sealed class RotationService : IRotationService
             return 0;
         }
 
-        var backups = await GetBackupsForRotationAsync(scheduleId);
+        var backups = await GetBackupsForRotationAsync(scheduleId, policy);
         var backupsToDelete = backups.ToList();
 
         _logger.LogDebug(
@@ -165,7 +165,6 @@ public sealed class RotationService : IRotationService
     /// </returns>
     public async Task<IEnumerable<BackupResult>> GetBackupsForRotationAsync(Guid scheduleId)
     {
-        var history = await _repository.GetBackupHistoryAsync(scheduleId, BackupConstants.FullBackupHistoryScanLimit);
         var policy = await _repository.GetRotationPolicyAsync(scheduleId);
 
         if (policy is null)
@@ -173,11 +172,28 @@ public sealed class RotationService : IRotationService
             return Enumerable.Empty<BackupResult>();
         }
 
+        return await GetBackupsForRotationAsync(scheduleId, policy);
+    }
+
+    /// <summary>
+    /// Selects the backups the given policy would delete, using an already loaded policy.
+    /// </summary>
+    /// <param name="scheduleId">The identifier of the backup schedule.</param>
+    /// <param name="policy">The rotation policy to apply. Must not be <c>null</c>.</param>
+    /// <returns>The candidate backups, ordered oldest first.</returns>
+    private async Task<List<BackupResult>> GetBackupsForRotationAsync(Guid scheduleId, RotationPolicy policy)
+    {
+        var history = await _repository.GetBackupHistoryAsync(scheduleId, BackupConstants.FullBackupHistoryScanLimit);
+
+        // Newest first. The first MinimumBackupCount entries are never candidates.
         var backupsList = history.OrderByDescending(b => b.StartedAt).ToList();
         var backupsToDelete = new List<BackupResult>();
         int remainingCount = backupsList.Count;
+        int protectedCount = Math.Max(policy.MinimumBackupCount, 0);
 
-        for (int i = policy.MinimumBackupCount; i < backupsList.Count; i++)
+        // Walk from oldest to newest so the count rule removes the oldest backups first.
+        // Kept candidates (unverified under VerifyBeforeDeletion) do not reduce remainingCount.
+        for (int i = backupsList.Count - 1; i >= protectedCount; i--)
         {
             var backup = backupsList[i];
 
@@ -243,7 +259,7 @@ public sealed class RotationService : IRotationService
             return (Enumerable.Empty<BackupResult>(), 0);
         }
 
-        var backupsForRotation = await GetBackupsForRotationAsync(scheduleId);
+        var backupsForRotation = await GetBackupsForRotationAsync(scheduleId, policy);
         var backupsToDelete = backupsForRotation.ToList();
         var diskSpaceFreed = backupsToDelete.Sum(b => b.BackupFileSizeBytes);
 
