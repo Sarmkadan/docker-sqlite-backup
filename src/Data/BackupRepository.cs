@@ -47,6 +47,16 @@ public class BackupRepository : IBackupRepository
             await command.ExecuteNonQueryAsync();
         }
 
+        // CREATE TABLE IF NOT EXISTS does not alter existing tables, so columns added after a
+        // database was first created are appended here.
+        await AddMissingColumnsAsync(connection, "BackupSchedules",
+            ("BackupMode", "INTEGER NOT NULL DEFAULT 0"));
+        await AddMissingColumnsAsync(connection, "BackupResults",
+            ("BackupMode", "INTEGER NOT NULL DEFAULT 0"),
+            ("BaseBackupResultId", "TEXT"),
+            ("OriginalFileSizeBytes", "INTEGER"),
+            ("CompressionRatio", "REAL"));
+
         _logger.LogInformation("Database schema initialized successfully");
     }
 
@@ -83,9 +93,10 @@ public class BackupRepository : IBackupRepository
         command.CommandText = @"
             INSERT INTO BackupSchedules
             (Id, Name, Description, DatabasePath, CronExpression, IsActive, CreatedAt, LastModifiedAt,
-             LastBackupAt, RetentionDays, MaxBackupCount, NotificationEmails, VerifyAfterBackup, StorageType)
+             LastBackupAt, RetentionDays, MaxBackupCount, NotificationEmails, VerifyAfterBackup, StorageType,
+             BackupMode)
             VALUES (@id, @name, @desc, @dbPath, @cron, @active, @created, @modified, @lastBackup,
-                    @retention, @maxCount, @emails, @verify, @storageType)";
+                    @retention, @maxCount, @emails, @verify, @storageType, @backupMode)";
 
         AddParameters(command, schedule);
         await command.ExecuteNonQueryAsync();
@@ -104,7 +115,7 @@ public class BackupRepository : IBackupRepository
             Name=@name, Description=@desc, DatabasePath=@dbPath, CronExpression=@cron,
             IsActive=@active, LastModifiedAt=@modified, LastBackupAt=@lastBackup,
             RetentionDays=@retention, MaxBackupCount=@maxCount, NotificationEmails=@emails,
-            VerifyAfterBackup=@verify, StorageType=@storageType
+            VerifyAfterBackup=@verify, StorageType=@storageType, BackupMode=@backupMode
             WHERE Id=@id";
 
         AddParameters(command, schedule);
@@ -194,10 +205,12 @@ public class BackupRepository : IBackupRepository
             INSERT INTO BackupResults
             (Id, ScheduleId, BackupJobId, Status, BackupFilePath, BackupFileSizeBytes, Checksum,
              StartedAt, CompletedAt, DurationMilliseconds, ErrorMessage, StackTrace, IsVerified,
-             VerifiedAt, Notes, IsStoredInS3, IsStoredLocally, S3ObjectKey)
+             VerifiedAt, Notes, IsStoredInS3, IsStoredLocally, S3ObjectKey, BackupMode, BaseBackupResultId,
+             OriginalFileSizeBytes, CompressionRatio)
             VALUES (@id, @scheduleId, @jobId, @status, @filePath, @fileSize, @checksum,
                     @started, @completed, @duration, @error, @stackTrace, @verified,
-                    @verifiedAt, @notes, @s3Stored, @localStored, @s3Key)";
+                    @verifiedAt, @notes, @s3Stored, @localStored, @s3Key, @backupMode, @baseId,
+                    @originalSize, @compressionRatio)";
 
         AddParameters(command, result);
         await command.ExecuteNonQueryAsync();
@@ -216,7 +229,9 @@ public class BackupRepository : IBackupRepository
             Status=@status, BackupFilePath=@filePath, BackupFileSizeBytes=@fileSize, Checksum=@checksum,
             StartedAt=@started, CompletedAt=@completed, DurationMilliseconds=@duration,
             ErrorMessage=@error, StackTrace=@stackTrace, IsVerified=@verified, VerifiedAt=@verifiedAt,
-            Notes=@notes, IsStoredInS3=@s3Stored, IsStoredLocally=@localStored, S3ObjectKey=@s3Key
+            Notes=@notes, IsStoredInS3=@s3Stored, IsStoredLocally=@localStored, S3ObjectKey=@s3Key,
+            BackupMode=@backupMode, BaseBackupResultId=@baseId, OriginalFileSizeBytes=@originalSize,
+            CompressionRatio=@compressionRatio
             WHERE Id=@id";
 
         AddParameters(command, result);
@@ -447,6 +462,37 @@ public class BackupRepository : IBackupRepository
 
     #region Helper Methods
 
+    /// <summary>
+    /// Appends columns that are missing from an existing table. Each column is added only when
+    /// <c>PRAGMA table_info</c> does not list it, so repeated calls are no-ops.
+    /// </summary>
+    private async Task AddMissingColumnsAsync(SqliteConnection connection, string table, params (string Column, string Definition)[] columns)
+    {
+        var existing = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        using (var pragma = connection.CreateCommand())
+        {
+            pragma.CommandText = $"PRAGMA table_info({table})";
+            using var reader = await pragma.ExecuteReaderAsync();
+            while (await reader.ReadAsync())
+            {
+                existing.Add(reader.GetString(reader.GetOrdinal("name")));
+            }
+        }
+
+        foreach (var (column, definition) in columns)
+        {
+            if (existing.Contains(column))
+            {
+                continue;
+            }
+
+            using var alter = connection.CreateCommand();
+            alter.CommandText = $"ALTER TABLE {table} ADD COLUMN {column} {definition}";
+            await alter.ExecuteNonQueryAsync();
+            _logger.LogInformation("Added missing column {Column} to {Table}", column, table);
+        }
+    }
+
     private static void AddParameters(SqliteCommand command, BackupSchedule schedule)
     {
         command.Parameters.AddWithValue("@id", schedule.Id.ToString());
@@ -463,6 +509,7 @@ public class BackupRepository : IBackupRepository
         command.Parameters.AddWithValue("@emails", schedule.NotificationEmails ?? "");
         command.Parameters.AddWithValue("@verify", schedule.VerifyAfterBackup ? 1 : 0);
         command.Parameters.AddWithValue("@storageType", schedule.StorageType);
+        command.Parameters.AddWithValue("@backupMode", schedule.BackupMode);
     }
 
     private static void AddParameters(SqliteCommand command, BackupResult result)
@@ -485,6 +532,10 @@ public class BackupRepository : IBackupRepository
         command.Parameters.AddWithValue("@s3Stored", result.IsStoredInS3 ? 1 : 0);
         command.Parameters.AddWithValue("@localStored", result.IsStoredLocally ? 1 : 0);
         command.Parameters.AddWithValue("@s3Key", result.S3ObjectKey ?? "");
+        command.Parameters.AddWithValue("@backupMode", result.BackupMode);
+        command.Parameters.AddWithValue("@baseId", (object?)result.BaseBackupResultId?.ToString() ?? DBNull.Value);
+        command.Parameters.AddWithValue("@originalSize", (object?)result.OriginalFileSizeBytes ?? DBNull.Value);
+        command.Parameters.AddWithValue("@compressionRatio", (object?)result.CompressionRatio ?? DBNull.Value);
     }
 
     private static void AddParameters(SqliteCommand command, RotationPolicy policy)
@@ -536,20 +587,21 @@ public class BackupRepository : IBackupRepository
     {
         return new BackupSchedule
         {
-            Id = Guid.Parse(reader.GetString(0)),
-            Name = reader.GetString(1),
-            Description = reader.GetString(2),
-            DatabasePath = reader.GetString(3),
-            CronExpression = reader.GetString(4),
-            IsActive = reader.GetInt32(5) == 1,
-            CreatedAt = DateTime.SpecifyKind(reader.GetDateTime(6), DateTimeKind.Utc),
-            LastModifiedAt = DateTime.SpecifyKind(reader.GetDateTime(7), DateTimeKind.Utc),
-            LastBackupAt = reader.IsDBNull(8) ? null : DateTime.SpecifyKind(reader.GetDateTime(8), DateTimeKind.Utc),
-            RetentionDays = reader.GetInt32(9),
-            MaxBackupCount = reader.GetInt32(10),
-            NotificationEmails = reader.GetString(11),
-            VerifyAfterBackup = reader.GetInt32(12) == 1,
-            StorageType = reader.GetInt32(13)
+            Id = ReadGuid(reader, "Id"),
+            Name = ReadNullableString(reader, "Name") ?? string.Empty,
+            Description = ReadNullableString(reader, "Description") ?? string.Empty,
+            DatabasePath = ReadNullableString(reader, "DatabasePath") ?? string.Empty,
+            CronExpression = ReadNullableString(reader, "CronExpression") ?? string.Empty,
+            IsActive = ReadInt32(reader, "IsActive") == 1,
+            CreatedAt = ReadUtc(reader, "CreatedAt"),
+            LastModifiedAt = ReadUtc(reader, "LastModifiedAt"),
+            LastBackupAt = ReadNullableUtc(reader, "LastBackupAt"),
+            RetentionDays = ReadInt32(reader, "RetentionDays"),
+            MaxBackupCount = ReadInt32(reader, "MaxBackupCount"),
+            NotificationEmails = ReadNullableString(reader, "NotificationEmails") ?? string.Empty,
+            VerifyAfterBackup = ReadInt32(reader, "VerifyAfterBackup") == 1,
+            StorageType = ReadInt32(reader, "StorageType"),
+            BackupMode = ReadInt32(reader, "BackupMode")
         };
     }
 
@@ -557,25 +609,71 @@ public class BackupRepository : IBackupRepository
     {
         return new BackupResult
         {
-            Id = Guid.Parse(reader.GetString(0)),
-            ScheduleId = Guid.Parse(reader.GetString(1)),
-            BackupJobId = Guid.Parse(reader.GetString(2)),
-            Status = reader.GetInt32(3),
-            BackupFilePath = reader.GetString(4),
-            BackupFileSizeBytes = reader.GetInt64(5),
-            Checksum = reader.GetString(6),
-            StartedAt = DateTime.SpecifyKind(reader.GetDateTime(7), DateTimeKind.Utc),
-            CompletedAt = reader.IsDBNull(8) ? null : DateTime.SpecifyKind(reader.GetDateTime(8), DateTimeKind.Utc),
-            DurationMilliseconds = reader.GetInt64(9),
-            ErrorMessage = reader.GetString(10),
-            StackTrace = reader.GetString(11),
-            IsVerified = reader.GetInt32(12) == 1,
-            VerifiedAt = reader.IsDBNull(13) ? null : DateTime.SpecifyKind(reader.GetDateTime(13), DateTimeKind.Utc),
-            Notes = reader.GetString(14),
-            IsStoredInS3 = reader.GetInt32(15) == 1,
-            IsStoredLocally = reader.GetInt32(16) == 1,
-            S3ObjectKey = reader.GetString(17)
+            Id = ReadGuid(reader, "Id"),
+            ScheduleId = ReadGuid(reader, "ScheduleId"),
+            BackupJobId = ReadGuid(reader, "BackupJobId"),
+            Status = ReadInt32(reader, "Status"),
+            BackupFilePath = ReadNullableString(reader, "BackupFilePath") ?? string.Empty,
+            BackupFileSizeBytes = ReadInt64(reader, "BackupFileSizeBytes"),
+            OriginalFileSizeBytes = ReadNullableInt64(reader, "OriginalFileSizeBytes"),
+            CompressionRatio = ReadNullableDouble(reader, "CompressionRatio"),
+            Checksum = ReadNullableString(reader, "Checksum") ?? string.Empty,
+            StartedAt = ReadUtc(reader, "StartedAt"),
+            CompletedAt = ReadNullableUtc(reader, "CompletedAt"),
+            DurationMilliseconds = ReadInt64(reader, "DurationMilliseconds"),
+            ErrorMessage = ReadNullableString(reader, "ErrorMessage"),
+            StackTrace = ReadNullableString(reader, "StackTrace"),
+            IsVerified = ReadInt32(reader, "IsVerified") == 1,
+            VerifiedAt = ReadNullableUtc(reader, "VerifiedAt"),
+            Notes = ReadNullableString(reader, "Notes") ?? string.Empty,
+            IsStoredInS3 = ReadInt32(reader, "IsStoredInS3") == 1,
+            IsStoredLocally = ReadInt32(reader, "IsStoredLocally") == 1,
+            S3ObjectKey = ReadNullableString(reader, "S3ObjectKey"),
+            BackupMode = ReadInt32(reader, "BackupMode"),
+            BaseBackupResultId = ReadNullableGuid(reader, "BaseBackupResultId")
         };
+    }
+
+    private static Guid ReadGuid(SqliteDataReader reader, string column) =>
+        Guid.Parse(reader.GetString(reader.GetOrdinal(column)));
+
+    private static Guid? ReadNullableGuid(SqliteDataReader reader, string column)
+    {
+        var text = ReadNullableString(reader, column);
+        return text is null ? null : Guid.Parse(text);
+    }
+
+    private static string? ReadNullableString(SqliteDataReader reader, string column)
+    {
+        var ordinal = reader.GetOrdinal(column);
+        return reader.IsDBNull(ordinal) ? null : reader.GetString(ordinal);
+    }
+
+    private static int ReadInt32(SqliteDataReader reader, string column) =>
+        reader.GetInt32(reader.GetOrdinal(column));
+
+    private static long ReadInt64(SqliteDataReader reader, string column) =>
+        reader.GetInt64(reader.GetOrdinal(column));
+
+    private static long? ReadNullableInt64(SqliteDataReader reader, string column)
+    {
+        var ordinal = reader.GetOrdinal(column);
+        return reader.IsDBNull(ordinal) ? null : reader.GetInt64(ordinal);
+    }
+
+    private static double? ReadNullableDouble(SqliteDataReader reader, string column)
+    {
+        var ordinal = reader.GetOrdinal(column);
+        return reader.IsDBNull(ordinal) ? null : reader.GetDouble(ordinal);
+    }
+
+    private static DateTime ReadUtc(SqliteDataReader reader, string column) =>
+        DateTime.SpecifyKind(reader.GetDateTime(reader.GetOrdinal(column)), DateTimeKind.Utc);
+
+    private static DateTime? ReadNullableUtc(SqliteDataReader reader, string column)
+    {
+        var ordinal = reader.GetOrdinal(column);
+        return reader.IsDBNull(ordinal) ? null : DateTime.SpecifyKind(reader.GetDateTime(ordinal), DateTimeKind.Utc);
     }
 
     private static RotationPolicy ReadRotationPolicy(SqliteDataReader reader)
@@ -651,7 +749,8 @@ public class BackupRepository : IBackupRepository
             MaxBackupCount INTEGER NOT NULL,
             NotificationEmails TEXT,
             VerifyAfterBackup INTEGER NOT NULL DEFAULT 1,
-            StorageType INTEGER NOT NULL DEFAULT 0
+            StorageType INTEGER NOT NULL DEFAULT 0,
+            BackupMode INTEGER NOT NULL DEFAULT 0
         )";
 
     private const string CreateBackupResultsTable = @"
@@ -674,6 +773,10 @@ public class BackupRepository : IBackupRepository
             IsStoredInS3 INTEGER NOT NULL DEFAULT 0,
             IsStoredLocally INTEGER NOT NULL DEFAULT 1,
             S3ObjectKey TEXT,
+            BackupMode INTEGER NOT NULL DEFAULT 0,
+            BaseBackupResultId TEXT,
+            OriginalFileSizeBytes INTEGER,
+            CompressionRatio REAL,
             FOREIGN KEY (ScheduleId) REFERENCES BackupSchedules(Id)
         )";
 
