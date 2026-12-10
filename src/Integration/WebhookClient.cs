@@ -11,6 +11,7 @@ using DockerSqliteBackup.Domain;
 using Microsoft.Extensions.Logging;
 
 [assembly: System.Runtime.CompilerServices.InternalsVisibleTo("Zaiets.docker.sqlite.backup.Tests")]
+[assembly: System.Runtime.CompilerServices.InternalsVisibleTo("docker-sqlite-backup.Tests")]
 
 namespace DockerSqliteBackup.Integration;
 

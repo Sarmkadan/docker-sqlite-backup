@@ -31,7 +31,7 @@ public class BackupWorker : BackgroundService
     private readonly ILogger<BackupWorker> _logger;
 
     private readonly Dictionary<Guid, DateTime> _scheduleLastRun = new();
-    private readonly Dictionary<Guid, CronExpression> _cronExpressions = new();
+    private DateTime _startedAtUtc;
     private int _activeBackups;
 
     public BackupWorker(
@@ -58,6 +58,7 @@ public class BackupWorker : BackgroundService
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
         _logger.LogInformation("Backup Worker service started");
+        _startedAtUtc = DateTime.UtcNow;
         var inFlightBackups = new List<Task>();
 
         while (!stoppingToken.IsCancellationRequested)
@@ -147,28 +148,52 @@ public class BackupWorker : BackgroundService
     /// </summary>
     private bool ShouldExecuteSchedule(BackupSchedule schedule)
     {
-        if (!_cronExpressions.TryGetValue(schedule.Id, out var cronExpression))
+        if (!CronExpression.TryParse(schedule.CronExpression, out _))
         {
-            try
-            {
-                cronExpression = CronExpression.Parse(schedule.CronExpression);
-                _cronExpressions[schedule.Id] = cronExpression;
-            }
-            catch (Exception ex)
-            {
-                _logger.LogError(ex, "Invalid cron expression for schedule {ScheduleId}: {Cron}",
-                    schedule.Id, schedule.CronExpression);
-                return false;
-            }
+            _logger.LogError("Invalid cron expression for schedule {ScheduleId}: {Cron}",
+                schedule.Id, schedule.CronExpression);
+            return false;
         }
 
-        if (!_scheduleLastRun.TryGetValue(schedule.Id, out var lastRun))
+        if (!_scheduleLastRun.TryGetValue(schedule.Id, out var anchorUtc))
         {
-            lastRun = DateTime.MinValue;
+            anchorUtc = SeedAnchorUtc(_appSettings.CatchUpOnStartup, schedule.LastBackupAt, _startedAtUtc);
         }
 
-        var nextOccurrence = cronExpression.GetNextOccurrence(lastRun);
-        return nextOccurrence.HasValue && nextOccurrence.Value <= DateTime.UtcNow;
+        return IsDue(schedule.CronExpression, anchorUtc, DateTime.UtcNow);
+    }
+
+    /// <summary>
+    /// Chooses the anchor for a schedule that has no in-process last-run time. With catch-up enabled and a
+    /// recorded backup, the anchor is that backup time, so an occurrence missed while the service was down
+    /// fires once. Otherwise the anchor is the worker start, so a fresh schedule waits for its next occurrence.
+    /// </summary>
+    /// <param name="catchUpOnStartup">Value of <see cref="AppSettings.CatchUpOnStartup"/>.</param>
+    /// <param name="lastBackupAtUtc">Last successful backup time, or <c>null</c> if none. Must have Kind=Utc.</param>
+    /// <param name="startedAtUtc">Worker start time. Must have Kind=Utc.</param>
+    /// <returns>The UTC anchor to compute the next occurrence from.</returns>
+    internal static DateTime SeedAnchorUtc(bool catchUpOnStartup, DateTime? lastBackupAtUtc, DateTime startedAtUtc)
+    {
+        return catchUpOnStartup && lastBackupAtUtc.HasValue ? lastBackupAtUtc.Value : startedAtUtc;
+    }
+
+    /// <summary>
+    /// Decides whether a cron schedule has an occurrence in the interval (<paramref name="anchorUtc"/>, <paramref name="nowUtc"/>].
+    /// </summary>
+    /// <param name="cronExpression">Five-field cron expression, parsed on every call so edits take effect immediately.</param>
+    /// <param name="anchorUtc">Time after which the next occurrence is searched. Must have Kind=Utc.</param>
+    /// <param name="nowUtc">Current time. Must have Kind=Utc.</param>
+    /// <returns><c>true</c> if the schedule is due; <c>false</c> if it is not due or the expression is invalid.</returns>
+    /// <exception cref="ArgumentException"><paramref name="anchorUtc"/> is not Kind=Utc.</exception>
+    internal static bool IsDue(string cronExpression, DateTime anchorUtc, DateTime nowUtc)
+    {
+        if (!CronExpression.TryParse(cronExpression, out var cron))
+        {
+            return false;
+        }
+
+        var nextOccurrence = cron.GetNextOccurrence(anchorUtc);
+        return nextOccurrence.HasValue && nextOccurrence.Value <= nowUtc;
     }
 
     /// <summary>
