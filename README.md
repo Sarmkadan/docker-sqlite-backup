@@ -28,6 +28,9 @@ services:
       AppSettings__EnableVerificationByDefault: "true"
       AppSettings__RetentionDays: "30"
       AppSettings__MaxBackupCount: "10"
+      Schedules__0__Name: app
+      Schedules__0__DatabasePath: /data/app.db
+      Schedules__0__CronExpression: "0 2 * * *"
       Logging__LogLevel__Default: "Information"
     volumes:
       - ./data:/data
@@ -60,6 +63,7 @@ The following environment variables are used (with defaults as shown in the dock
 - `AppSettings__MaxBackupCount`: Maximum number of backups to retain (default: `10`)
 - `AppSettings__DryRun`: Log the actions each schedule would take (backup, destination, rotation deletions) without writing, uploading, or deleting anything (default: `false`)
 - `Logging__LogLevel__Default`: Default log level (default: `Information`)
+- `Schedules__0__Name`, `Schedules__0__DatabasePath`, `Schedules__0__CronExpression`: the first backup schedule. Without at least one schedule nothing is backed up. See [Schedules](#schedules).
 
 ### Verifying the First Backup
 
@@ -70,6 +74,43 @@ After starting the stack with `docker compose up -d`, you can verify the first b
 3. Checking the backups directory: `ls -la ./backups` (on the host) should show a backup file.
 
 Alternatively, you can check the health endpoint: `curl http://localhost:8080/health` should return a 200 OK when the service is healthy.
+
+## Schedules
+
+Backups run for the entries of the `Schedules` configuration array. On every start, before the backup worker begins, each entry is created or updated:
+
+```json
+"Schedules": [
+  {
+    "Name": "app",
+    "DatabasePath": "/data/app.db",
+    "CronExpression": "0 2 * * *",
+    "VerifyAfterBackup": true,
+    "RetentionDays": 30,
+    "MaxBackupCount": 10
+  }
+]
+```
+
+The same entry as environment variables (the application reads the `BACKUP_` prefix; the Quick Start uses the unprefixed form `Schedules__0__Name`, which is equivalent):
+
+```bash
+BACKUP_Schedules__0__Name=app
+BACKUP_Schedules__0__DatabasePath=/data/app.db
+BACKUP_Schedules__0__CronExpression="0 2 * * *"
+```
+
+- `Name` (required): unique, compared case-insensitively. It identifies the schedule across restarts and names its backup subdirectory.
+- `DatabasePath` (required): the SQLite file to back up. Rewritten on every start.
+- `CronExpression` (required): five fields. Rewritten on every start when it differs from the stored value.
+- `VerifyAfterBackup`, `RetentionDays` (1 to 3650) and `MaxBackupCount` (at least 1) are optional. When omitted they default to `AppSettings__EnableVerificationByDefault`, `AppSettings__RetentionDays` and `AppSettings__MaxBackupCount`. They are applied only when the schedule is created.
+
+On every start:
+
+- A name with no matching schedule creates one, together with a rotation policy (see [Retention configuration](#retention-configuration)).
+- A matching schedule has `DatabasePath` and `CronExpression` rewritten when they differ. Its `Id`, `LastBackupAt` and other settings are kept.
+- Schedules in the database that are not listed in configuration are left unchanged.
+- An invalid entry (blank or duplicate name, blank path, invalid cron expression, retention or count out of range) stops startup with an `OptionsValidationException` that names the entry, such as `Schedules[0].CronExpression`.
 
 ## Restore a backup
 
@@ -121,8 +162,10 @@ There is no restore command in the CLI. Restoring is a manual file copy with the
 
 **Current behaviour:**
 
-- Deletion happens during rotation. Rotation uses one `RotationPolicy` row per backup schedule, stored in the `RotationPolicies` table. If a schedule has no row, rotation does nothing. No code in this repository creates a row outside of tests, so by default no backups are deleted.
-- `AppSettings__RetentionDays` and `AppSettings__MaxBackupCount` are bound from configuration, but no service reads them. Setting them does not change what gets deleted.
+- Deletion happens during rotation. Rotation uses one `RotationPolicy` row per backup schedule, stored in the `RotationPolicies` table. If a schedule has no row, rotation does nothing.
+- For each entry in `Schedules`, a policy row is saved when its schedule has none: `Strategy` `Combined`, `MaxAgeDays` set to the entry's retention days, `MaxBackupCount` set to the entry's maximum count, and `MinimumBackupCount` set to the smaller of `3` and `MaxBackupCount`. A policy that already exists is never overwritten by this seeding, so manual edits are kept.
+- `AppSettings__RetentionDays` and `AppSettings__MaxBackupCount` are the defaults for entries that do not set their own values. They apply only when the schedule is created; changing them later does not change existing schedules or policies.
+- To change the rotation of an existing schedule, save a new policy with `IRotationService.SaveRotationPolicyAsync` (see the examples below).
 - `RetentionPolicy` (`src/Domain/RetentionPolicy.cs`) models daily, weekly and monthly tiers through `DailyRetentionDays`, `WeeklyRetentionWeeks`, `MonthlyRetentionMonths` and `MaxTotalStorageBytes`. It is bound from the `RetentionPolicy` configuration section and validated at startup (keep-counts and storage cap must not be negative; at least one tier must be greater than zero). Nothing enforces it at runtime, so setting these values does not change what gets deleted.
 
 **`RotationPolicy` fields** (`src/Domain/RotationPolicy.cs`, saved with `IRotationService.SaveRotationPolicyAsync`):

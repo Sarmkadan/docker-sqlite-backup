@@ -4,6 +4,7 @@ using DockerSqliteBackup.Configuration;
 using FluentAssertions;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.Hosting;
+using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Options;
 using Xunit;
 
@@ -114,7 +115,12 @@ namespace DockerSqliteBackup.Tests.Configuration
         private static IHost BuildHost(Dictionary<string, string?> settings) =>
             new HostBuilder()
                 .ConfigureAppConfiguration(config => config.AddInMemoryCollection(settings))
-                .ConfigureServices((context, services) => services.AddBackupOptions(context.Configuration))
+                .ConfigureServices((context, services) =>
+                {
+                    services.AddLogging();
+                    services.AddBackupOptions(context.Configuration);
+                    services.AddBackupServices(new AppSettings());
+                })
                 .Build();
     }
 }

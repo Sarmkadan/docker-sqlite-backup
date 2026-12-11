@@ -8,6 +8,7 @@ using DockerSqliteBackup.Health;
 using DockerSqliteBackup.Services;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Options;
 
 using ArgumentNullException = DockerSqliteBackup.Exceptions.ArgumentNullException;
@@ -90,7 +91,9 @@ public static class ServiceCollectionExtensions
     public const string RetentionPolicySectionName = "RetentionPolicy";
 
     /// <summary>
-    /// Binds the <c>AppSettings</c> and <c>RetentionPolicy</c> configuration sections and validates them when the host starts.
+    /// Binds the <c>AppSettings</c>, <c>RetentionPolicy</c> and <c>Schedules</c> configuration sections and validates them when the host starts.
+    /// Also registers <see cref="ScheduleSeedingService"/>, which creates or updates the configured schedules when the host starts.
+    /// Requires <see cref="AddBackupServices"/> to be registered as well.
     /// An invalid value surfaces as an <see cref="Microsoft.Extensions.Options.OptionsValidationException"/>
     /// from <c>IHost.StartAsync</c>, naming the offending property.
     /// </summary>
@@ -121,6 +124,18 @@ public static class ServiceCollectionExtensions
             .Bind(configuration.GetSection(RetentionPolicySectionName))
             .ValidateOnStart();
         services.AddSingleton<IValidateOptions<RetentionPolicy>, RetentionPolicyOptionsValidator>();
+
+        // The schedule array is read with Get because it is a root-level array, not a property of the options object.
+        services.AddOptions<ScheduleSeedingOptions>()
+            .Configure(options => options.Schedules = configuration
+                .GetSection(ScheduleSeedingOptions.SectionName)
+                .Get<ScheduleSeedingItem[]>() ?? [])
+            .ValidateOnStart();
+        services.AddSingleton<IValidateOptions<ScheduleSeedingOptions>, ScheduleSeedingOptionsValidator>();
+
+        // Registered after the options so validation runs first. Hosted services start in registration order,
+        // so this seeds schedules before BackupWorker is started by the caller.
+        services.AddHostedService<ScheduleSeedingService>();
 
         return services;
     }
