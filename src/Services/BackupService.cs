@@ -360,12 +360,28 @@ public sealed class BackupService : IBackupService
         }
     }
 
-    private static string GenerateBackupPath(BackupSchedule schedule, DateTime timestamp)
+    private string GenerateBackupPath(BackupSchedule schedule, DateTime timestamp)
     {
-        var baseDir = Path.Combine(AppContext.BaseDirectory, BackupConstants.BackupsDirectoryName);
+        var baseDir = _appSettings.GetLocalBackupRoot();
         var scheduleDir = Path.Combine(baseDir, SanitizeFileName(schedule.Name));
+        EnsureDirectoryInsideRoot(baseDir, scheduleDir, schedule.Id);
         var fileName = $"{BackupConstants.SqliteBackupFilePrefix}{timestamp.ToString(BackupConstants.BackupFileTimestampFormat)}{BackupConstants.SqliteBackupFileExtension}";
         return Path.Combine(scheduleDir, fileName);
+    }
+
+    private static void EnsureDirectoryInsideRoot(string root, string scheduleDir, Guid scheduleId)
+    {
+        var fullRoot = Path.GetFullPath(root);
+        var rootPrefix = Path.EndsInDirectorySeparator(fullRoot)
+            ? fullRoot
+            : fullRoot + Path.DirectorySeparatorChar;
+        var fullScheduleDir = Path.GetFullPath(scheduleDir);
+
+        // A name such as ".." or "." (or one that sanitizes to nothing) would resolve to the root or its parent.
+        if (fullScheduleDir.Length <= fullRoot.Length || !fullScheduleDir.StartsWith(rootPrefix, StringComparison.Ordinal))
+        {
+            throw new InvalidScheduleException("Schedule name cannot be used as a backup directory name", scheduleId);
+        }
     }
 
     private static string SanitizeFileName(string fileName)

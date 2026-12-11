@@ -48,9 +48,9 @@ public class BackupServiceEncryptionFailClosedTests : IDisposable
             command.ExecuteNonQuery();
         }
 
-        // Unique per test so the snapshot directory under AppContext.BaseDirectory is not shared with other tests.
+        // Backups go to LocalStoragePath (the per-test work directory) under the schedule name.
         _scheduleName = $"EncryptionFailClosed-{Guid.NewGuid():N}";
-        _scheduleBackupDirectory = Path.Combine(AppContext.BaseDirectory, BackupConstants.BackupsDirectoryName, _scheduleName);
+        _scheduleBackupDirectory = Path.Combine(_workDirectory, _scheduleName);
     }
 
     public void Dispose()

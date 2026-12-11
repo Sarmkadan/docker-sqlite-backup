@@ -43,7 +43,7 @@ namespace DockerSqliteBackup.Tests.Services
             _repositoryMock.Setup(r => r.CreateBackupResultAsync(It.IsAny<BackupResult>()))
                 .ReturnsAsync((BackupResult result) => result);
 
-            // Backups are written under AppContext.BaseDirectory/backups/<schedule name>, so a unique name isolates each test.
+            // Backups are written under LocalStoragePath (the per-test temp directory)/<schedule name>.
             _schedule = new BackupSchedule
             {
                 Id = Guid.NewGuid(),
@@ -73,12 +73,6 @@ namespace DockerSqliteBackup.Tests.Services
         public void Dispose()
         {
             SqliteConnection.ClearAllPools();
-
-            var backupDirectory = Path.Combine(AppContext.BaseDirectory, DockerSqliteBackup.Constants.BackupConstants.BackupsDirectoryName, _schedule.Name);
-            if (Directory.Exists(backupDirectory))
-            {
-                Directory.Delete(backupDirectory, recursive: true);
-            }
 
             if (Directory.Exists(_testDirectory))
             {

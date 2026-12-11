@@ -1,7 +1,9 @@
 #nullable enable
 
 using System;
+using System.IO;
 using System.Linq;
+using DockerSqliteBackup.Constants;
 
 namespace DockerSqliteBackup.Configuration;
 
@@ -87,6 +89,29 @@ public static class AppSettingsExtensions
     {
         ArgumentNullException.ThrowIfNull(settings);
         return nowUtc.AddDays(-settings.RetentionDays);
+    }
+
+    /// <summary>
+    /// Resolves the root directory for local backups from <see cref="AppSettings.LocalStoragePath"/>.
+    /// </summary>
+    /// <param name="settings">The application settings. Cannot be <see langword="null"/>.</param>
+    /// <returns>
+    /// The path as configured when it is absolute. A relative path is combined with <see cref="AppContext.BaseDirectory"/>,
+    /// so the default <c>backups</c> resolves to <c>&lt;AppContext.BaseDirectory&gt;/backups</c>.
+    /// A null or whitespace value falls back to <c>backups</c>. The directory is not created.
+    /// </returns>
+    /// <exception cref="ArgumentNullException">Thrown if <paramref name="settings"/> is <see langword="null"/>.</exception>
+    public static string GetLocalBackupRoot(this AppSettings settings)
+    {
+        ArgumentNullException.ThrowIfNull(settings);
+
+        var configured = string.IsNullOrWhiteSpace(settings.LocalStoragePath)
+            ? BackupConstants.BackupsDirectoryName
+            : settings.LocalStoragePath;
+
+        return Path.IsPathRooted(configured)
+            ? configured
+            : Path.Combine(AppContext.BaseDirectory, configured);
     }
 
     /// <summary>

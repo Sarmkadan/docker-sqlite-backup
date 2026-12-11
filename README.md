@@ -55,7 +55,7 @@ networks:
 The following environment variables are used (with defaults as shown in the docker-compose.yml):
 
 - `AppSettings__DatabasePath`: Path to the SQLite database file (default: `/data/app.db`)
-- `AppSettings__LocalStoragePath`: Path to store backups (default: `/backups`)
+- `AppSettings__LocalStoragePath`: Directory that holds the backups. An absolute path is used as is. A relative path is resolved against the application directory (`AppContext.BaseDirectory`), so the default `backups` is `<application directory>/backups`. The Compose files set `/backups`, which is the mounted volume.
 - `AppSettings__MaxConcurrentBackups`: Maximum number of concurrent backups (default: `3`)
 - `AppSettings__BackupTimeoutSeconds`: Timeout for each backup in seconds (default: `3600`)
 - `AppSettings__EnableVerificationByDefault`: Whether to enable verification by default (default: `true`)
@@ -114,23 +114,25 @@ On every start:
 
 ## Restore a backup
 
-Backups are plain files in the local storage directory (`AppSettings__LocalStoragePath`, `/backups` in the container, `./backups` on the host). File names follow `backup_<schedule>_<yyyy-MM-dd_HH-mm-ss>.sqlite`, with a `.gz` suffix when compression is enabled. Encrypted backups have an additional `.enc` suffix.
+Backups are plain files in the local storage directory (`AppSettings__LocalStoragePath`, `/backups` in the container, `./backups` on the host). Each schedule has its own subdirectory, `<storage directory>/<schedule name>/`. The schedule name is sanitized for use as a directory name. File names follow `backup_<yyyy-MM-dd_HH-mm-ss>.sqlite`, where the timestamp is UTC. Encrypted backups add an `.enc` suffix and compressed backups add a `.gz` suffix, in that order (for example `backup_<timestamp>.sqlite.enc.gz`).
+
+Backups created before `LocalStoragePath` was honoured were written to `/app/backups/<schedule name>/` inside the container, not to the `/backups` volume. They are not moved. Their `BackupResult.BackupFilePath` values are absolute, so the application still reaches them at that path while the container exists. Copy them out with `docker cp` before the container is recreated, because that location is not persisted.
 
 There is no restore command in the CLI. Restoring is a manual file copy with the application stopped.
 
-1. **List the backups** (newest first):
+1. **List the backups** for a schedule (newest first):
 
    ```bash
-   ls -lt ./backups
+   ls -lt ./backups/<schedule>
    # or from inside the container
-   docker compose exec sqlite-backup ls -lt /backups
+   docker compose exec sqlite-backup ls -lt /backups/<schedule>
    ```
 
 2. **Prepare the file.** Decompress `.gz` backups and check the result:
 
    ```bash
-   gunzip -k ./backups/backup_<schedule>_<timestamp>.sqlite.gz
-   sqlite3 ./backups/backup_<schedule>_<timestamp>.sqlite "PRAGMA integrity_check;"   # expect: ok
+   gunzip -k ./backups/<schedule>/backup_<timestamp>.sqlite.gz
+   sqlite3 ./backups/<schedule>/backup_<timestamp>.sqlite "PRAGMA integrity_check;"   # expect: ok
    ```
 
    `.enc` backups must be decrypted with the application's encryption key (`BACKUP_ENCRYPTION_KEY`) before they can be used. See `docs/encryption.md`.
@@ -145,11 +147,11 @@ There is no restore command in the CLI. Restoring is a manual file copy with the
 
    ```bash
    cp ./data/app.db ./data/app.db.pre-restore 2>/dev/null || true
-   cp ./backups/backup_<schedule>_<timestamp>.sqlite ./data/app.db
+   cp ./backups/<schedule>/backup_<timestamp>.sqlite ./data/app.db
    rm -f ./data/app.db-wal ./data/app.db-shm   # stale WAL files from the old database, if present
    ```
 
-   If the data is in a named volume rather than a bind mount, use `docker cp ./backups/<file> <app-container>:/data/app.db` while the container is stopped.
+   If the data is in a named volume rather than a bind mount, use `docker cp ./backups/<schedule>/<file> <app-container>:/data/app.db` while the container is stopped.
 
 5. **Restart the application:**
 
@@ -256,7 +258,7 @@ Each `BackupSchedule` carries a cron expression (`CronExpression` field) that de
 `ExecuteBackupAsync` runs these steps in order:
 
 1. **Validate** the schedule. A null schedule throws `ArgumentNullException`. An invalid schedule throws `InvalidScheduleException`. A missing database file throws `DatabaseAccessException`.
-2. **Choose a path** of `<AppContext.BaseDirectory>/backups/<schedule name>/backup_<timestamp>.sqlite`. The schedule name is sanitized for use as a directory name. The directory is created if needed.
+2. **Choose a path** of `<storage root>/<schedule name>/backup_<yyyy-MM-dd_HH-mm-ss>.sqlite`, where the storage root comes from `AppSettings.LocalStoragePath` through `AppSettingsExtensions.GetLocalBackupRoot`. An absolute path is used as is, and a relative path is resolved against `AppContext.BaseDirectory`. The schedule name is sanitized for use as a directory name. A name that would resolve to the storage root or its parent (`.` or `..`) throws `InvalidScheduleException`. The directory is created if needed.
 3. **Snapshot** the database. Full mode copies the database with the SQLite Online Backup API from a read-only connection. Incremental mode (see below) first checkpoints the WAL.
 4. **Encrypt** the file if `EnableEncryption` is set (AES-256, `.enc` suffix). The key is read from `BACKUP_ENCRYPTION_KEY`, then from `AppSettings.EncryptionKey`, and must be a Base64-encoded 32-byte value. Encryption fails closed: if `EnableEncryption` is set and no valid key is available, the plaintext snapshot is deleted, the backup throws a `ConfigurationException` that names the key source without its value, nothing is stored or uploaded, and a failed result is recorded. The host also refuses to start in this state (see `AppSettingsOptionsValidator`).
 5. **Compress** the file with gzip (`.gz` suffix) if `CompressBackups` is set. If compression fails, the uncompressed file is kept and a warning is logged.

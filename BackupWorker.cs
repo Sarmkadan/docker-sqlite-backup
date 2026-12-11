@@ -324,15 +324,14 @@ public class BackupWorker : BackgroundService
     /// Describes where a backup for the schedule would be written. Local backups mirror the path
     /// built by <c>BackupService</c>; remote backups use the bucket/container and key prefix.
     /// </summary>
-    private static string DescribeDryRunDestination(BackupSchedule schedule)
+    private string DescribeDryRunDestination(BackupSchedule schedule)
     {
         return schedule.StorageConfiguration switch
         {
             S3Configuration s3 => $"s3://{s3.BucketName}/{s3.ObjectKeyPrefix}",
             AzureConfiguration azure => $"azure://{azure.ContainerName}/{azure.BlobPrefix}",
             _ => Path.Combine(
-                AppContext.BaseDirectory,
-                "backups",
+                _appSettings.GetLocalBackupRoot(),
                 string.Concat(schedule.Name.Split(Path.GetInvalidFileNameChars()))),
         };
     }

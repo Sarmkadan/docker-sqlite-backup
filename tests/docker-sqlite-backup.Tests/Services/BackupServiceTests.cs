@@ -376,10 +376,10 @@ namespace DockerSqliteBackup.Tests
                 .ReturnsAsync((BackupResult result) => result);
         }
 
-        private static string BackupDirectoryFor(string scheduleName) =>
-            Path.Combine(AppContext.BaseDirectory, DockerSqliteBackup.Constants.BackupConstants.BackupsDirectoryName, scheduleName);
+        private string BackupDirectoryFor(string scheduleName) =>
+            Path.Combine(_testDirectory, scheduleName);
 
-        private static void DeleteBackupDirectory(string scheduleName)
+        private void DeleteBackupDirectory(string scheduleName)
         {
             var directory = BackupDirectoryFor(scheduleName);
             if (Directory.Exists(directory))

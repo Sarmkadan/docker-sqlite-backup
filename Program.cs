@@ -35,7 +35,7 @@ if (args.Length > 0 && string.Equals(args[0], "healthcheck", StringComparison.Or
 }
 
 // The '--list' flag prints the backups that already exist in local storage and exits
-// without starting the host. Local backups are written under AppContext.BaseDirectory/backups.
+// without starting the host. Local backups are written under AppSettings.LocalStoragePath.
 if (args.Length > 0 && string.Equals(args[0], "--list", StringComparison.OrdinalIgnoreCase))
 {
     var listConfiguration = new ConfigurationBuilder()
@@ -55,7 +55,7 @@ if (args.Length > 0 && string.Equals(args[0], "--list", StringComparison.Ordinal
     var backups = await storageService.ListBackupInfosAsync(new LocalStorageConfiguration
     {
         Name = "Local",
-        BaseDirectory = Path.Combine(AppContext.BaseDirectory, "backups"),
+        BaseDirectory = listSettings.GetLocalBackupRoot(),
     });
 
     if (backups.Count == 0)
