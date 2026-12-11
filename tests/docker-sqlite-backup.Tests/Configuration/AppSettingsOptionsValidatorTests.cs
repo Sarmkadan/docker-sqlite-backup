@@ -72,6 +72,44 @@ namespace DockerSqliteBackup.Tests.Configuration
             result.Succeeded.Should().BeTrue();
         }
 
+        /// <summary>
+        /// Tests that a multipart part size below the 5 MiB S3 minimum fails when streaming uploads are enabled.
+        /// </summary>
+        [Fact]
+        public void Validate_WithS3PartSizeBelowMinimumAndStreamingEnabled_FailsNamingProperty()
+        {
+            // Arrange
+            var settings = CreateSettings();
+            settings.EnableStreamingS3Uploads = true;
+            settings.S3MultipartPartSizeBytes = 5 * 1024 * 1024 - 1;
+
+            // Act
+            var result = new AppSettingsOptionsValidator().Validate(null, settings);
+
+            // Assert
+            result.Failed.Should().BeTrue();
+            result.Failures.Should().ContainSingle()
+                .Which.Should().Contain(nameof(AppSettings.S3MultipartPartSizeBytes));
+        }
+
+        /// <summary>
+        /// Tests that the part size is not checked when streaming uploads are disabled, because it is unused then.
+        /// </summary>
+        [Fact]
+        public void Validate_WithS3PartSizeBelowMinimumAndStreamingDisabled_Succeeds()
+        {
+            // Arrange
+            var settings = CreateSettings();
+            settings.EnableStreamingS3Uploads = false;
+            settings.S3MultipartPartSizeBytes = 1024;
+
+            // Act
+            var result = new AppSettingsOptionsValidator().Validate(null, settings);
+
+            // Assert
+            result.Succeeded.Should().BeTrue();
+        }
+
         private AppSettings CreateSettings() => new()
         {
             LocalStoragePath = _backupDirectory

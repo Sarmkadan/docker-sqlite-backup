@@ -2,10 +2,13 @@
 
 using Amazon.S3;
 using Amazon.S3.Model;
+using Amazon.S3.Transfer;
+using DockerSqliteBackup.Configuration;
 using DockerSqliteBackup.Domain;
 using DockerSqliteBackup.Events;
 using DockerSqliteBackup.Exceptions;
 using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Options;
 
 using ArgumentNullException = System.ArgumentNullException;
 using ArgumentException = System.ArgumentException;
@@ -19,11 +22,24 @@ public sealed class S3StorageBackend : IStorageBackend
 {
     private readonly ILogger<S3StorageBackend> _logger;
     private readonly IBackupEventPublisher _eventPublisher;
+    private readonly IOptions<AppSettings> _appSettings;
+    private readonly Func<S3Configuration, IAmazonS3> _clientFactory;
 
-    public S3StorageBackend(ILogger<S3StorageBackend> logger, IBackupEventPublisher eventPublisher)
+    public S3StorageBackend(ILogger<S3StorageBackend> logger, IBackupEventPublisher eventPublisher, IOptions<AppSettings> appSettings)
+        : this(logger, eventPublisher, appSettings, CreateS3Client)
+    {
+    }
+
+    internal S3StorageBackend(
+        ILogger<S3StorageBackend> logger,
+        IBackupEventPublisher eventPublisher,
+        IOptions<AppSettings> appSettings,
+        Func<S3Configuration, IAmazonS3> clientFactory)
     {
         _logger = logger;
         _eventPublisher = eventPublisher;
+        _appSettings = appSettings;
+        _clientFactory = clientFactory;
     }
 
     public async Task<string> UploadBackupAsync(string filePath, StorageConfiguration config)
@@ -166,20 +182,14 @@ public sealed class S3StorageBackend : IStorageBackend
 
         try
         {
-            var configObj = new AmazonS3Config
+            // Probe only the configured bucket: ListBuckets needs account-wide permissions that bucket-scoped credentials lack.
+            using var client = _clientFactory(s3Config);
+            await client.ListObjectsV2Async(new ListObjectsV2Request
             {
-                RegionEndpoint = Amazon.RegionEndpoint.GetBySystemName(s3Config.RegionName ?? "us-east-1"),
-                UseAccelerateEndpoint = false
-            };
-
-            if (!string.IsNullOrEmpty(s3Config.CustomEndpoint))
-            {
-                configObj.ServiceURL = s3Config.CustomEndpoint;
-            }
-
-            using var client = new AmazonS3Client(s3Config.AccessKeyId, s3Config.SecretAccessKey, configObj);
-            var response = await client.ListBucketsAsync();
-            return response?.Buckets?.Any(b => b.BucketName == s3Config.BucketName) ?? false;
+                BucketName = s3Config.BucketName,
+                MaxKeys = 1
+            });
+            return true;
         }
         catch
         {
@@ -241,21 +251,44 @@ public sealed class S3StorageBackend : IStorageBackend
     {
         return await ExecuteWithRetryAsync(async () =>
         {
-            using var s3Client = CreateS3Client(config);
+            using var s3Client = _clientFactory(config);
             var fileName = Path.GetFileName(filePath);
             var key = Path.Combine(config.ObjectKeyPrefix, fileName).Replace("\\", "/");
+            var serverSideEncryptionMethod = config.EnableServerSideEncryption ? ServerSideEncryptionMethod.AES256 : null;
+            var storageClass = S3StorageClass.FindValue(
+                string.IsNullOrWhiteSpace(config.StorageClass) ? "STANDARD" : config.StorageClass);
 
-            var request = new PutObjectRequest
+            if (_appSettings.Value.EnableStreamingS3Uploads)
             {
-                BucketName = config.BucketName,
-                Key = key,
-                FilePath = filePath,
-                ServerSideEncryptionMethod = config.EnableServerSideEncryption ? ServerSideEncryptionMethod.AES256 : null,
-                StorageClass = S3StorageClass.FindValue(
-                    string.IsNullOrWhiteSpace(config.StorageClass) ? "STANDARD" : config.StorageClass)
-            };
+                // TransferUtility switches to multipart upload for files larger than PartSize, which avoids the
+                // 5 GB single-PUT limit and retries individual parts instead of re-sending the whole file.
+                using var transferUtility = new TransferUtility(s3Client);
+                var uploadRequest = new TransferUtilityUploadRequest
+                {
+                    BucketName = config.BucketName,
+                    Key = key,
+                    FilePath = filePath,
+                    PartSize = _appSettings.Value.S3MultipartPartSizeBytes,
+                    ServerSideEncryptionMethod = serverSideEncryptionMethod,
+                    StorageClass = storageClass
+                };
 
-            await s3Client.PutObjectAsync(request);
+                await transferUtility.UploadAsync(uploadRequest);
+            }
+            else
+            {
+                var request = new PutObjectRequest
+                {
+                    BucketName = config.BucketName,
+                    Key = key,
+                    FilePath = filePath,
+                    ServerSideEncryptionMethod = serverSideEncryptionMethod,
+                    StorageClass = storageClass
+                };
+
+                await s3Client.PutObjectAsync(request);
+            }
+
             _logger.LogInformation("Successfully uploaded backup to S3: {Key}", key);
 
             return key;
@@ -289,20 +322,36 @@ public sealed class S3StorageBackend : IStorageBackend
 
     private async Task<IEnumerable<(string, long, DateTime)>> ListS3BackupsAsync(S3Configuration config)
     {
-        using var s3Client = CreateS3Client(config);
-        var request = new ListObjectsV2Request
-        {
-            BucketName = config.BucketName,
-            Prefix = config.ObjectKeyPrefix
-        };
+        using var s3Client = _clientFactory(config);
+        var backups = new List<(string, long, DateTime)>();
+        string? continuationToken = null;
 
-        var response = await s3Client.ListObjectsV2Async(request);
-        return response.S3Objects.Select(obj =>
-            (obj.Key, obj.Size, obj.LastModified.ToUniversalTime())
-        ).ToList();
+        do
+        {
+            var request = new ListObjectsV2Request
+            {
+                BucketName = config.BucketName,
+                Prefix = config.ObjectKeyPrefix,
+                ContinuationToken = continuationToken
+            };
+
+            var response = await s3Client.ListObjectsV2Async(request);
+            if (response.S3Objects != null)
+            {
+                backups.AddRange(response.S3Objects.Select(obj =>
+                    (obj.Key, obj.Size, obj.LastModified.ToUniversalTime())));
+            }
+
+            continuationToken = response.IsTruncated && !string.IsNullOrEmpty(response.NextContinuationToken)
+                ? response.NextContinuationToken
+                : null;
+        }
+        while (continuationToken != null);
+
+        return backups;
     }
 
-    private AmazonS3Client CreateS3Client(S3Configuration config)
+    internal static AmazonS3Config BuildClientConfig(S3Configuration config)
     {
         var s3Config = new AmazonS3Config
         {
@@ -312,8 +361,15 @@ public sealed class S3StorageBackend : IStorageBackend
         if (!string.IsNullOrEmpty(config.CustomEndpoint))
         {
             s3Config.ServiceURL = config.CustomEndpoint;
+            // S3-compatible endpoints such as MinIO do not resolve virtual-host style bucket DNS names.
+            s3Config.ForcePathStyle = true;
         }
 
-        return new AmazonS3Client(config.AccessKeyId, config.SecretAccessKey, s3Config);
+        return s3Config;
+    }
+
+    private static AmazonS3Client CreateS3Client(S3Configuration config)
+    {
+        return new AmazonS3Client(config.AccessKeyId, config.SecretAccessKey, BuildClientConfig(config));
     }
 }

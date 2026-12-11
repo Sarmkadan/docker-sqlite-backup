@@ -14,6 +14,9 @@ namespace DockerSqliteBackup.Configuration;
 /// </summary>
 public sealed class AppSettingsOptionsValidator : IValidateOptions<AppSettings>
 {
+    // S3 rejects multipart parts smaller than 5 MiB, except for the last part of an upload.
+    private const int MinS3MultipartPartSizeBytes = 5 * 1024 * 1024;
+
     /// <inheritdoc />
     public ValidateOptionsResult Validate(string? name, AppSettings options)
     {
@@ -36,10 +39,24 @@ public sealed class AppSettingsOptionsValidator : IValidateOptions<AppSettings>
         }
 
         ValidateEncryptionKey(options, failures);
+        ValidateS3PartSize(options, failures);
 
         return failures.Count == 0
             ? ValidateOptionsResult.Success
             : ValidateOptionsResult.Fail(failures);
+    }
+
+    private static void ValidateS3PartSize(AppSettings options, List<string> failures)
+    {
+        // The part size is only used by streaming uploads, so it is checked only when they are enabled.
+        if (!options.EnableStreamingS3Uploads || options.S3MultipartPartSizeBytes >= MinS3MultipartPartSizeBytes)
+        {
+            return;
+        }
+
+        failures.Add(
+            $"{nameof(AppSettings.S3MultipartPartSizeBytes)} must be at least {MinS3MultipartPartSizeBytes} bytes (5 MiB) " +
+            $"when {nameof(AppSettings.EnableStreamingS3Uploads)} is true, but was {options.S3MultipartPartSizeBytes}.");
     }
 
     private static void ValidateEncryptionKey(AppSettings options, List<string> failures)
